@@ -327,6 +327,11 @@ stateDiagram-v2
     Off --> Off: power_on() failed<br/>(the board powers off again)
 ```
 
+After the hold time the display powers off, so the next update waits for the
+power-up. An application that knows an update is coming can call
+`squid_display_power_on()` before it draws the image: the display goes to
+`Held`, and the hold time starts anew.
+
 SQUID includes support for the TPS65185, a common e-paper power chip
 (`squid_tps65185_power.h`): power-up sequencing, fault checks, VCOM, its
 thermistor input and its VCOM kick-back measurement. The sequence belongs to

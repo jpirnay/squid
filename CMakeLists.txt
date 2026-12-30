@@ -37,6 +37,10 @@ set(SQUID_WAVEFORM_SOURCES
     third_party/metalio_waveforms/src/my_waveform_trim.c
 )
 
+# The tables of one panel from epdiy's (LGPL-3.0). Not in the host libraries: its
+# tables have the same names as those in epdiy_tables.c.
+set(SQUID_ED047TC2_SOURCES src/waveforms/ed047tc2_tables.c)
+
 # epdiy's tables (LGPL-3.0): host tests and tools only. An application that
 # wants them compiles this file itself.
 set(SQUID_HOST_WAVEFORM_SOURCES src/waveforms/epdiy_tables.c)
@@ -62,7 +66,8 @@ set(SQUID_DEVICE_SOURCES
 
 if(ESP_PLATFORM)
     idf_component_register(
-        SRCS ${SQUID_CORE_SOURCES} ${SQUID_SIMD_SOURCES} ${SQUID_WAVEFORM_SOURCES} ${SQUID_DEVICE_SOURCES}
+        SRCS ${SQUID_CORE_SOURCES} ${SQUID_SIMD_SOURCES} ${SQUID_WAVEFORM_SOURCES} ${SQUID_ED047TC2_SOURCES}
+             ${SQUID_DEVICE_SOURCES}
         INCLUDE_DIRS ${SQUID_PUBLIC_INCLUDE_DIRS}
         # squid_tps65185_i2c.h includes driver/i2c_master.h.
         REQUIRES esp_driver_i2c

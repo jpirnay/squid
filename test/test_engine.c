@@ -651,7 +651,6 @@ static void test_start_all_transitions_at_once_keeps_each_sequence(void) {
         CHECK_EQUAL_INT(stats.rescheduled_phases + SQUID_ENGINE_DISCHARGE_FRAMES, recorder.frame_count);
 
         long wrong = 0;
-        int latest_source_last_push = -1;
         for (int row = 0; row < PANEL_HEIGHT; row++) {
             for (int pixel_index = 0; pixel_index < PANEL_WIDTH; pixel_index++) {
                 uint8_t target_level = image_level(target_image, row, pixel_index);
@@ -661,9 +660,6 @@ static void test_start_all_transitions_at_once_keeps_each_sequence(void) {
                     uint8_t code = squid_waveform_drive_code(source, phase, current_level, target_level);
                     if (code == SQUID_DRIVE_HOLD) continue;
                     if (first_push < 0) first_push = phase;
-                    if (target_level != current_level && phase > latest_source_last_push) {
-                        latest_source_last_push = phase;
-                    }
                 }
                 for (int frame = 0; frame < recorder.frame_count; frame++) {
                     uint8_t expected = SQUID_DRIVE_HOLD;
@@ -675,7 +671,7 @@ static void test_start_all_transitions_at_once_keeps_each_sequence(void) {
             }
         }
         CHECK_EQUAL_INT(0, wrong);
-        /* The table's trailing holds after the latest push are kept. */
+        /* Nothing after the latest push but the discharge frames. */
         int longest = 0;
         for (int frame = 0; frame < recorder.frame_count; frame++) {
             for (int row = 0; row < PANEL_HEIGHT; row++) {
@@ -684,7 +680,7 @@ static void test_start_all_transitions_at_once_keeps_each_sequence(void) {
                 }
             }
         }
-        CHECK_EQUAL_INT(source_phases - 1 - latest_source_last_push, stats.rescheduled_phases - longest);
+        CHECK_EQUAL_INT(stats.rescheduled_phases, longest);
         squid_engine_destroy(engine);
     }
 }

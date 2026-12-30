@@ -418,6 +418,7 @@ static void test_full_and_clear_drive_every_pixel(void) {
     reset_fakes();
     for (int phase = 0; phase < 2; phase++) {
         test_waveform_set(&gray_waveform, 0, phase, SQUID_LEVEL_WHITE, SQUID_LEVEL_WHITE, SQUID_DRIVE_TOWARD_WHITE);
+        test_waveform_set(&gray_waveform, 0, phase, SQUID_LEVEL_BLACK, SQUID_LEVEL_BLACK, SQUID_DRIVE_TOWARD_BLACK);
     }
     squid_display_t* display = create_display(&full_board, 0);
     squid_display_set_glass(display, white_image);
@@ -433,14 +434,23 @@ static void test_full_and_clear_drive_every_pixel(void) {
     frames_before = frames_scanned;
     squid_display_stats_t stats;
     squid_display_update(display, white_image, SQUID_REFRESH_CLEAR, &stats);
-    CHECK(every_net_drive_is(4)); /* to white, then to the image */
+    CHECK(every_net_drive_is(0)); /* to black, then to the image */
     CHECK_EQUAL_INT(2 * full_frames, frames_scanned - frames_before);
     CHECK_EQUAL_INT(2 * full_frames, stats.update.frames_scanned);
 
     squid_sim_panel_reset_net_drive(&sim_panel);
     squid_display_update(display, black_image, SQUID_REFRESH_CLEAR, NULL);
-    CHECK(every_net_drive_is(0)); /* to white, then to black */
+    CHECK(every_net_drive_is(-4)); /* to black, twice */
     CHECK_EQUAL_INT(4 * full_frames, frames_scanned - frames_before);
+
+    squid_display_destroy(display);
+
+    /* An unknown image goes through white. */
+    display = create_display(&full_board, 0);
+    squid_sim_panel_reset_net_drive(&sim_panel);
+    squid_display_update(display, white_image, SQUID_REFRESH_PARTIAL, &stats);
+    CHECK_EQUAL_INT(SQUID_REFRESH_CLEAR, stats.refresh);
+    CHECK(every_net_drive_is(4));
     squid_display_destroy(display);
 }
 

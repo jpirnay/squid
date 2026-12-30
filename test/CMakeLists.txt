@@ -43,6 +43,18 @@ foreach(test_name IN ITEMS test_pixels test_engine test_pixel_pairs)
     add_test(NAME ${test_name}_simd COMMAND ${test_name}_simd)
 endforeach()
 
+# Updates of changed pixels, and the tables of the 960 x 540 ED047TC2 (the last
+# test includes them, to compare them with the file they come from).
+foreach(test_name IN ITEMS test_changes_only test_erased_edges)
+    add_executable(${test_name} ${test_name}.c ${CMAKE_CURRENT_SOURCE_DIR}/../src/waveforms/ed047tc2_tables.c)
+endforeach()
+add_executable(test_ed047tc2_tables test_ed047tc2_tables.c)
+foreach(test_name IN ITEMS test_changes_only test_erased_edges test_ed047tc2_tables)
+    target_link_libraries(${test_name} PRIVATE squid)
+    target_compile_options(${test_name} PRIVATE -Wall -Wextra)
+    add_test(NAME ${test_name} COMMAND ${test_name})
+endforeach()
+
 # The assembly kernels themselves, run in an interpreter.
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_test(NAME simd_kernels COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/run_simd_kernels.py)

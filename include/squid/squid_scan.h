@@ -137,6 +137,7 @@ typedef struct {
      * 20 MHz it is 350 to 400 us when nothing holds the interrupt up, and rows are
      * lost from about 1050 us (three blocks). */
     uint32_t last_stream_longest_refill_gap_us;
+    int64_t last_stream_start_us; /**< esp_timer time when the last stream started */
 } squid_scan_stats_t;
 
 /** The scan backend: the claimed peripherals and its DMA lists. */

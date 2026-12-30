@@ -61,14 +61,17 @@ struct squid_display {
     uint8_t* glass_state;       /* the engine's, 4 bits per pixel */
     uint8_t* frame_buffer;
     uint8_t* transition_buffer;
-    uint8_t* white_row;         /* target of a clearing pass, 4 bits per pixel */
+    uint8_t* clear_row;         /* target of a clearing pass, 4 bits per pixel */
+    bool black_background;      /* squid_display_set_background() */
 
     bool needs_full;  /* the next update drives every pixel */
-    bool needs_clear; /* the next update clears to white first */
+    bool needs_clear; /* the panel shows an unknown image: the next update is a CLEAR, through white */
 
     int temperature_celsius;    /* the last good reading; before one, the default */
     int64_t temperature_due_us; /* when to read it again */
     bool temperature_failing;   /* logged */
+    uint32_t temperature_us;    /* what reading it took in this update */
+    int64_t scan_start_us;      /* when the first frame of this update started, 0 before that */
 };
 
 /* ---- power (callers hold power_lock) ---- */
@@ -163,6 +166,7 @@ static int panel_temperature(squid_display_t* display) {
                  display->temperature_celsius);
     }
     display->temperature_failing = !good;
+    display->temperature_us = (uint32_t)(esp_timer_get_time() - now_us);
     display->temperature_due_us = now_us + (good ? TEMPERATURE_REFRESH_US : TEMPERATURE_RETRY_US);
     return display->temperature_celsius;
 }
@@ -177,26 +181,41 @@ static squid_err_t run_pass(squid_display_t* display, const uint8_t* image, cons
         .temperature_celsius = panel_temperature(display),
         .flags = flags,
     };
-    return squid_engine_update(display->engine, &request, &sink, stats);
+    squid_err_t result = squid_engine_update(display->engine, &request, &sink, stats);
+    if (!display->scan_start_us && stats->frames_scanned > 0) {
+        squid_scan_stats_t scan_stats;
+        squid_scan_get_stats(display->scan, &scan_stats);
+        display->scan_start_us = scan_stats.last_stream_start_us;
+    }
+    return result;
 }
 
 static squid_err_t run_refresh(squid_display_t* display, const uint8_t* image, squid_refresh_t refresh,
                                squid_update_stats_t* stats) {
     const squid_display_waveforms_t* waveforms = &display->waveforms;
+    const unsigned erased_edges = SQUID_UPDATE_START_ALL_TRANSITIONS_AT_ONCE | SQUID_UPDATE_DARKEN_ERASED_EDGES;
     switch (refresh) {
         case SQUID_REFRESH_FAST:
-            return run_pass(display, image, waveforms->fast, SQUID_MODE_DU, 0, stats);
+            return run_pass(display, image, waveforms->fast, SQUID_MODE_DU, display->black_background ? erased_edges : 0,
+                            stats);
         case SQUID_REFRESH_PARTIAL:
             /* Unchanged pixels are left alone, so delayed starts have nothing to
              * line up with: all transitions start at once. */
             return run_pass(display, image, waveforms->partial, SQUID_MODE_GC16,
-                            SQUID_UPDATE_START_ALL_TRANSITIONS_AT_ONCE, stats);
+                            display->black_background ? erased_edges : SQUID_UPDATE_START_ALL_TRANSITIONS_AT_ONCE,
+                            stats);
         case SQUID_REFRESH_FULL:
             return run_pass(display, image, waveforms->full, SQUID_MODE_GC16, SQUID_UPDATE_DRIVE_ALL_PIXELS,
                             stats);
         case SQUID_REFRESH_CLEAR: {
+            /* Through black: 0.1 to 0.4 % of black to white is left of the image
+             * before, through white 0.3 to 1.2 % (an ED047TC2 at 24 C, text under
+             * grays). An unknown image through white: where it is black and the
+             * engine takes it for white, black would be driven darker still. */
+            uint8_t level = display->needs_clear ? SQUID_LEVEL_WHITE : SQUID_LEVEL_BLACK;
+            memset(display->clear_row, level << 4 | level, display->board->panel->width / 2u);
             squid_err_t result =
-                run_pass(display, display->white_row, waveforms->full, SQUID_MODE_GC16,
+                run_pass(display, display->clear_row, waveforms->full, SQUID_MODE_GC16,
                          SQUID_UPDATE_DRIVE_ALL_PIXELS | SQUID_UPDATE_TARGET_IS_ONE_ROW, stats);
             if (result != SQUID_OK) return result;
             squid_update_stats_t clearing = *stats;
@@ -226,6 +245,8 @@ squid_err_t squid_display_update(squid_display_t* display, const uint8_t* image,
     squid_scan_stats_t scan_after;
     squid_scan_get_stats(display->scan, &scan_before);
     xSemaphoreTake(display->power_lock, portMAX_DELAY);
+    display->temperature_us = 0;
+    display->scan_start_us = 0;
     int64_t start_us = esp_timer_get_time();
     squid_err_t result = power_on_locked(display);
     stats.power_on_us = (uint32_t)(esp_timer_get_time() - start_us);
@@ -252,14 +273,26 @@ squid_err_t squid_display_update(squid_display_t* display, const uint8_t* image,
         }
     }
     stats.duration_us = (uint32_t)(esp_timer_get_time() - start_us);
+    stats.temperature_us = display->temperature_us;
+    if (display->scan_start_us) stats.scan_start_us = (uint32_t)(display->scan_start_us - start_us);
     xSemaphoreGive(display->power_lock);
 
     squid_scan_get_stats(display->scan, &scan_after);
     stats.filler_frames = scan_after.late_frames - scan_before.late_frames;
+    stats.repeated_frames = scan_after.repeated_frames - scan_before.repeated_frames;
+    stats.missed_decisions = scan_after.missed_decisions - scan_before.missed_decisions;
+    stats.late_decisions = scan_after.late_decisions - scan_before.late_decisions;
+    stats.longest_refill_gap_us = scan_after.last_stream_longest_refill_gap_us;
+    stats.shortest_frame_us = scan_after.last_stream_shortest_frame_us;
+    stats.longest_frame_us = scan_after.last_stream_longest_frame_us;
     stats.average_frame_us = scan_after.last_stream_average_frame_us;
     stats.temperature_celsius = display->temperature_celsius;
     if (stats_out) *stats_out = stats;
     return result;
+}
+
+void squid_display_set_background(squid_display_t* display, bool black) {
+    if (display) display->black_background = black;
 }
 
 squid_err_t squid_display_set_glass(squid_display_t* display, const uint8_t* image) {
@@ -383,11 +416,10 @@ static squid_err_t create_engine(squid_display_t* display, int frame_buffer_coun
     display->glass_state = allocate_image_memory(display->image_bytes);
     display->transition_buffer = allocate_image_memory(pixels);
     display->frame_buffer = allocate_frame_memory((size_t)frame_buffer_count * (pixels / 4));
-    display->white_row = heap_caps_aligned_alloc(BUFFER_ALIGNMENT, panel->width / 2u, MALLOC_CAP_8BIT);
-    if (!display->glass_state || !display->transition_buffer || !display->frame_buffer || !display->white_row) {
+    display->clear_row = heap_caps_aligned_alloc(BUFFER_ALIGNMENT, panel->width / 2u, MALLOC_CAP_8BIT);
+    if (!display->glass_state || !display->transition_buffer || !display->frame_buffer || !display->clear_row) {
         return SQUID_ERR_NO_MEM;
     }
-    memset(display->white_row, SQUID_LEVEL_WHITE << 4 | SQUID_LEVEL_WHITE, panel->width / 2u);
     const squid_engine_config_t engine_config = {
         .width = panel->width,
         .height = panel->height,
@@ -474,7 +506,7 @@ void squid_display_destroy(squid_display_t* display) {
     if (display->power.destroy) display->power.destroy(display->power.context);
     squid_engine_destroy(display->engine);
     squid_scan_destroy(display->scan);
-    heap_caps_free(display->white_row);
+    heap_caps_free(display->clear_row);
     heap_caps_free(display->frame_buffer);
     heap_caps_free(display->transition_buffer);
     heap_caps_free(display->glass_state);

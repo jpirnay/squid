@@ -173,12 +173,12 @@ enum {
      * Start every transition's drive in the first frame, instead of where the
      * waveform table puts it. Tables line transitions up to finish together,
      * so a short one waits idle phases before its first push. Each pixel still
-     * gets exactly its table
-     * sequence, gaps inside it included; only the idle phases before its
-     * first push go. The update is as long as the longest sequence present,
-     * plus the table's trailing hold phases. Pixels then finish at different
-     * times during the update; the end state is the same. (Tables with
-     * per-phase times are refused; see squid_engine_update.)
+     * gets exactly its table sequence, gaps inside it included; only the idle
+     * phases before its first push and the holds after the latest last push
+     * go (SQUID_ENGINE_DISCHARGE_FRAMES rewrites every pixel to 0 V at the
+     * end). Pixels then finish at different times during the update; the end
+     * state is the same. (Tables with per-phase times are refused; see
+     * squid_engine_update.)
      */
     SQUID_UPDATE_START_ALL_TRANSITIONS_AT_ONCE = 1u << 3,
     /**
@@ -187,6 +187,19 @@ enum {
      * clearing pass on a 1216 x 684 panel then needs 608 bytes, not 416 KB).
      */
     SQUID_UPDATE_TARGET_IS_ONE_ROW = 1u << 4,
+    /**
+     * Differential update on a black background: black pixels that stay black
+     * within 2 pixels of one that turns black are driven with it, for the last
+     * third (in DU the last seventh) of the table's white -> black drive. A push reaches a little past
+     * its pixel, so writing white text also lightens the black around it, and
+     * next to pixels that are never driven this stays: the outlines of old
+     * text add up from page to page.
+     * The push is not balanced by one toward white. Balanced ones (the table's
+     * own black -> black, or short ones) only moved the outline outward.
+     * Needs SQUID_UPDATE_START_ALL_TRANSITIONS_AT_ONCE and a transition buffer,
+     * and is ignored without them or with SQUID_UPDATE_DRIVE_ALL_PIXELS.
+     */
+    SQUID_UPDATE_DARKEN_ERASED_EDGES = 1u << 5,
 };
 
 /** One update: what to show, where, and with which waveform mode. */
@@ -218,7 +231,7 @@ typedef struct {
     int32_t analysis_us;           /**< comparing target and glass state, row by row */
     int32_t planning_us;           /**< rescheduling and frame planning */
     int32_t first_frame_render_us; /**< rendering the first frame */
-    int32_t glass_commit_us;       /**< copying the target into the glass state at the end */
+    int32_t glass_commit_us;       /**< copying what changed into the glass state at the end */
     int32_t render_total_us;       /**< all frames rendered (lookup tables + kernel), summed */
     int32_t render_max_us;         /**< the slowest single frame */
     int32_t sink_wait_total_us;    /**< time spent waiting for the sink to free a frame buffer */

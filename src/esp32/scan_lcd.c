@@ -651,6 +651,7 @@ static void start_stream(squid_scan_t* scan) {
     park_gate_clock(scan);
     connect_gate_clock(scan);
     squid_scan_feed_start_lcd(scan); /* also loads the settings (update bit) */
+    scan->stats.last_stream_start_us = esp_timer_get_time();
 }
 
 squid_err_t squid_scan_queue_frame(squid_scan_t* scan, const uint8_t* const* rows, int row_count,

@@ -51,7 +51,8 @@ typedef enum {
     SQUID_REFRESH_FAST,    /**< changed pixels, DU: black and white targets only */
     SQUID_REFRESH_PARTIAL, /**< changed pixels, GC16 */
     SQUID_REFRESH_FULL,    /**< every pixel, GC16 */
-    SQUID_REFRESH_CLEAR,   /**< every pixel to white, then every pixel to the image */
+    SQUID_REFRESH_CLEAR,   /**< every pixel to black, or to white when the glass state is unknown, then to
+                                the image */
 } squid_refresh_t;
 
 /** What one update did. */
@@ -61,7 +62,15 @@ typedef struct {
                                   * frames_rendered and render_max_us cover both. */
     uint32_t power_on_us;        /**< part of duration_us spent powering up */
     uint32_t duration_us;        /**< the whole call */
+    uint32_t scan_start_us;      /**< from the call to the first frame on its way to the panel; 0: none was */
+    uint32_t temperature_us;     /**< part of it spent reading the temperature; 0 when it was not due */
     uint32_t filler_frames;      /**< see squid_scan_stats_t.late_frames */
+    uint32_t repeated_frames;    /**< see squid_scan_stats_t.repeated_frames */
+    uint32_t missed_decisions;   /**< see squid_scan_stats_t.missed_decisions */
+    uint32_t late_decisions;     /**< see squid_scan_stats_t.late_decisions */
+    uint32_t longest_refill_gap_us; /**< of the last pass, see squid_scan_stats_t */
+    uint32_t shortest_frame_us;  /**< of the last pass */
+    uint32_t longest_frame_us;   /**< of the last pass */
     uint32_t average_frame_us;   /**< of the last pass */
     int temperature_celsius;     /**< the waveform tables were chosen for this */
 } squid_display_stats_t;
@@ -94,6 +103,13 @@ void squid_display_destroy(squid_display_t* display);
  */
 squid_err_t squid_display_update(squid_display_t* display, const uint8_t* image, squid_refresh_t refresh,
                                  squid_display_stats_t* stats_out);
+
+/**
+ * What most of the screen shows: white (the default), or black for white text
+ * on black. On black, FAST and PARTIAL also darken the black around what they
+ * erase (SQUID_UPDATE_DARKEN_ERASED_EDGES). Call it from the task that updates.
+ */
+void squid_display_set_background(squid_display_t* display, bool black);
 
 /** Tells the display what the glass shows (same format as an update's image),
  * for example an image left from before a reboot. */

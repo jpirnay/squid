@@ -15,6 +15,7 @@
       "+<display.c>",
       "+<power/*.c>",
       "+<esp32/*.c>",
+      "+<waveforms/ed047tc2_tables.c>",
       "+<waveforms/metalio_tables.c>",
       "+<../third_party/metalio_waveforms/src/my_waveform.c>",
       "+<../third_party/metalio_waveforms/src/my_waveform_trim.c>"

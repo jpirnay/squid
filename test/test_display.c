@@ -136,6 +136,7 @@ static test_waveform_t fast_waveform; /* DU */
 static int temperature_reads;
 static int panel_celsius;
 static bool temperature_fails;
+static int temperature_read_ms; /* how long a reading takes */
 static bool prepare_fails;
 
 static squid_err_t fake_waveforms(void* context, squid_display_waveforms_t* waveforms_out) {
@@ -152,6 +153,7 @@ static squid_err_t fake_prepare(void* context) {
 static squid_err_t fake_temperature(void* context, int* celsius_out) {
     (void)context;
     temperature_reads++;
+    if (temperature_read_ms) advance_time_us(temperature_read_ms * 1000LL);
     *celsius_out = panel_celsius;
     return temperature_fails ? SQUID_ERR_IO : SQUID_OK;
 }
@@ -214,7 +216,7 @@ static void reset_fakes(void) {
     power_faults_while_measuring = outputs_not_enabled = outputs_not_disabled = false;
     power_off_failures = 0;
     driven_vcom_millivolts = measured_vcom_millivolts = 0;
-    frames_scanned = temperature_reads = 0;
+    frames_scanned = temperature_reads = temperature_read_ms = 0;
     panel_celsius = 3;
     temperature_fails = false;
     memset(black_image, 0x00, sizeof(black_image));
@@ -300,6 +302,81 @@ static void test_power_hold(void) {
     squid_display_update(display, black_image, SQUID_REFRESH_FAST, NULL);
     CHECK_EQUAL_INT(SQUID_OK, squid_display_power_off(display));
     CHECK(calls_were("+Oov-"));
+    squid_display_destroy(display);
+}
+
+/* The rails brought up for an update that is about to come. */
+static void test_power_on_ahead(void) {
+    reset_fakes();
+    squid_display_t* display = create_display(&full_board, HOLD_MS);
+    squid_display_set_glass(display, white_image);
+    calls_were("p");
+    CHECK_EQUAL_INT(SQUID_OK, squid_display_power_on(display));
+    CHECK(calls_were("+ov") && rails_up); /* held, the outputs never on */
+    CHECK_EQUAL_INT(1, temperature_reads);
+    CHECK_EQUAL_INT(0, frames_scanned);
+    squid_display_update(display, black_image, SQUID_REFRESH_FAST, NULL);
+    CHECK(calls_were("VOov")); /* no power-up of its own */
+    CHECK_EQUAL_INT(1, temperature_reads);
+
+    /* With the rails up, a new hold. */
+    advance_time_us((HOLD_MS - 1000) * 1000LL);
+    CHECK_EQUAL_INT(SQUID_OK, squid_display_power_on(display));
+    advance_time_us((HOLD_MS - 1000) * 1000LL);
+    CHECK(calls_were("ov") && rails_up);
+    advance_time_us(2000 * 1000LL); /* and no update follows */
+    CHECK(calls_were("-") && !rails_up);
+
+    /* The hold would have ended while the temperature is read: the timer then
+     * finds the display busy, and the rails must not stay up. */
+    CHECK_EQUAL_INT(SQUID_OK, squid_display_power_on(display));
+    advance_time_us((HOLD_MS - 1000) * 1000LL);
+    CHECK_EQUAL_INT(SQUID_OK, squid_display_power_on(display));
+    advance_time_us((HOLD_MS - 1000) * 1000LL);
+    CHECK_EQUAL_INT(SQUID_OK, squid_display_power_on(display));
+    advance_time_us(HOLD_MS * 1000LL - 1000);
+    int reads_before = temperature_reads;
+    temperature_read_ms = 5;
+    stub_timers_run_while_locked = true;
+    CHECK_EQUAL_INT(SQUID_OK, squid_display_power_on(display));
+    stub_timers_run_while_locked = false;
+    temperature_read_ms = 0;
+    CHECK_EQUAL_INT(reads_before + 1, temperature_reads);
+    CHECK(calls_were("+ovovovov") && rails_up);
+    advance_time_us((HOLD_MS + 1000) * 1000LL);
+    CHECK(calls_were("-") && !rails_up);
+
+    /* A failure leaves the panel off, and the update powers it up itself. */
+    power_up_fails = true;
+    CHECK_EQUAL_INT(SQUID_ERR_POWER, squid_display_power_on(display));
+    CHECK(calls_were("+o-") && !rails_up);
+    power_up_fails = false;
+    CHECK_EQUAL_INT(SQUID_OK, squid_display_update(display, white_image, SQUID_REFRESH_FAST, NULL));
+    CHECK(calls_were("+Oov"));
+
+    /* Rails lost during the hold: up again now, not when the update comes. */
+    power_faulty = true;
+    CHECK_EQUAL_INT(SQUID_OK, squid_display_power_on(display));
+    CHECK(calls_were("+ov") && rails_up);
+    power_faulty = false;
+
+    /* No hold without VCOM off or without its timer: the panel is off, and the caller hears of it. */
+    vcom_fails = true;
+    CHECK_EQUAL_INT(SQUID_ERR_POWER, squid_display_power_on(display));
+    CHECK(calls_were("ov-") && !rails_up);
+    vcom_fails = false;
+    stub_timer_start_fails = true;
+    CHECK_EQUAL_INT(SQUID_ERR_POWER, squid_display_power_on(display));
+    CHECK(calls_were("+ov-") && !rails_up);
+    stub_timer_start_fails = false;
+    squid_display_destroy(display);
+    calls_were("-");
+
+    /* Without a hold there is nothing to keep the rails for. */
+    display = create_display(&full_board, 0);
+    calls_were("p");
+    CHECK_EQUAL_INT(SQUID_OK, squid_display_power_on(display));
+    CHECK(calls_were(""));
     squid_display_destroy(display);
 }
 
@@ -552,6 +629,7 @@ int main(void) {
     squid_sim_panel_init(&sim_panel, WIDTH, HEIGHT, SQUID_PACKING_FIRST_PIXEL_HIGH_BITS);
     RUN_TEST(test_unknown_glass_is_cleared);
     RUN_TEST(test_power_hold);
+    RUN_TEST(test_power_on_ahead);
     RUN_TEST(test_failed_power_off_is_retried);
     RUN_TEST(test_full_and_clear_drive_every_pixel);
     RUN_TEST(test_failed_temperature_reading_keeps_the_last);

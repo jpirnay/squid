@@ -100,6 +100,18 @@ squid_err_t squid_display_update(squid_display_t* display, const uint8_t* image,
 squid_err_t squid_display_set_glass(squid_display_t* display, const uint8_t* image);
 
 /**
+ * Powers the panel up for an update that is about to come, so that the update
+ * does not wait for it: call it while the image is still being drawn, from a
+ * task that may wait for the power-up. It also reads the temperature when that is
+ * due, then starts the hold, or starts it anew when the rails are up already. When
+ * no update follows, the hold ends as after one. Without a hold
+ * (squid_display_config_t.power_hold_ms, and a power supply that can switch VCOM
+ * off) it does nothing. After an error the panel is powered off again, and the
+ * update powers it up itself.
+ */
+squid_err_t squid_display_power_on(squid_display_t* display);
+
+/**
  * Ends the hold and powers the panel off, trying for up to 1 s. Returns
  * SQUID_ERR_POWER if the rails may still be up. Call it before deep sleep, a
  * light sleep the application starts itself, or a restart: no timer can switch

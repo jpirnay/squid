@@ -90,12 +90,18 @@ static squid_err_t power_off_locked(squid_display_t* display) {
     return result;
 }
 
+/* False when a held panel has lost its rails. */
+static bool power_holds(const squid_display_t* display) {
+    const squid_power_ops_t* power = &display->power;
+    return !power->check_power || power->check_power(power->context) == SQUID_OK;
+}
+
 /* Rails and VCOM up, outputs enabled: from the hold, or by a full power-up. */
 static squid_err_t power_on_locked(squid_display_t* display) {
     const squid_power_ops_t* power = &display->power;
     esp_timer_stop(display->power_off_timer);
-    if (display->powered && ((power->check_power && power->check_power(power->context) != SQUID_OK) ||
-                             power->set_vcom_enabled(power->context, true) != SQUID_OK)) {
+    if (display->powered &&
+        (!power_holds(display) || power->set_vcom_enabled(power->context, true) != SQUID_OK)) {
         ESP_LOGE(TAG, "panel power lost since the last update");
         display->powered = false;
     }
@@ -262,6 +268,26 @@ squid_err_t squid_display_set_glass(squid_display_t* display, const uint8_t* ima
     display->needs_full = false;
     display->needs_clear = false;
     return SQUID_OK;
+}
+
+squid_err_t squid_display_power_on(squid_display_t* display) {
+    if (!display) return SQUID_ERR_ARG;
+    const squid_power_ops_t* power = &display->power;
+    if (!display->power_hold_ms || !power->set_vcom_enabled) return SQUID_OK; /* there is no hold */
+    squid_err_t result = SQUID_OK;
+    xSemaphoreTake(display->power_lock, portMAX_DELAY);
+    /* Also with the rails up: a timer that runs out while the lock is held here
+     * does nothing, and nobody would end that hold. */
+    esp_timer_stop(display->power_off_timer);
+    if (!display->powered || !power_holds(display)) {
+        result = power->power_on(power->context);
+        display->powered = result == SQUID_OK;
+    }
+    if (result == SQUID_OK) panel_temperature(display);
+    hold_or_power_off_locked(display, result == SQUID_OK);
+    if (result == SQUID_OK && !display->powered) result = SQUID_ERR_POWER; /* no hold: powered off again */
+    xSemaphoreGive(display->power_lock);
+    return result;
 }
 
 squid_err_t squid_display_power_off(squid_display_t* display) {

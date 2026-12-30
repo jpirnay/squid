@@ -157,6 +157,9 @@ if (!stored_vcom) {
     squid_display_calibrate_vcom(display, &stored_vcom); /* per panel: store it */
 }
 squid_display_update(display, image, SQUID_REFRESH_FULL, NULL);
+
+squid_display_power_on(display); /* optional: the update need not wait for the power-up */
+/* ... draw next_image ... */
 squid_display_update(display, next_image, SQUID_REFRESH_PARTIAL, NULL);
 
 squid_display_power_off(display); /* before sleep or a restart; check the result */

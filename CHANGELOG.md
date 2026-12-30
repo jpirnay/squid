@@ -19,6 +19,7 @@ First release.
   calibration.
 - One display object from one constant board description (`squid_display.h`),
   which handles power, buffers, temperature and recovery after failures.
+  `squid_display_power_on()` powers the panel up ahead of an update.
 - PC simulator, unit tests, benchmarks, and examples for the board SQUID is
   tested on.
 

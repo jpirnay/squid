@@ -34,6 +34,7 @@
 #include "boards/common/display/epdiy/epd_internals.h"
 #include "kernels.h"
 #include "plan.h"
+#include "scan_start.h"
 
 /* Bytes of 4-bit image and of drive codes per 8-pixel group. */
 #define GROUP_IMAGE_BYTES (SQUID_RENDER_PIXEL_GROUP / 2)
@@ -76,6 +77,7 @@ struct squid_engine {
     uint8_t* all_hold_row;                 /* shared row of zeros for rows that drive nothing */
     row_span_t* row_spans;                 /* per row, from the analysis pass */
     squid_transition_set_t* row_transitions; /* per row: transitions in its span */
+    int groups_rendered;                     /* 8-pixel groups rendered for the run being queued */
     /* Kept here rather than on the stack: ESP32 task stacks are small. */
     squid_frame_plan_t plan;      /* about 1 KB */
     squid_phase_lookup_t lookup;  /* 256 bytes */
@@ -698,6 +700,11 @@ static bool row_needs_render(squid_engine_t* engine, const squid_phase_tables_t*
     return true;
 }
 
+static void count_rendered_row(squid_engine_t* engine, const row_span_t* span, squid_update_stats_t* stats) {
+    engine->groups_rendered += span->end_group - span->first_group;
+    stats->rows_rendered++;
+}
+
 /* Renders the dirty span of `row` from its transition row (in the transition
  * buffer or in a band copy). The row's transitions intersect this phase's
  * driven set, so at least one code in the span is not HOLD. */
@@ -710,7 +717,7 @@ static void render_row_from_transitions(squid_engine_t* engine, const squid_phas
                                 span->first_group * SQUID_RENDER_PIXEL_GROUP,
                                 span->end_group * SQUID_RENDER_PIXEL_GROUP);
     engine->frame_row_table[row] = drive_row;
-    stats->rows_rendered++;
+    count_rendered_row(engine, span, stats);
 }
 
 /* Starts copying band job `job_index` into its slot of the band ring. */
@@ -811,7 +818,7 @@ static squid_err_t render_frame(squid_engine_t* engine, const squid_phase_tables
         const row_span_t* span = &engine->row_spans[row];
         int span_pixels = (span->end_group - span->first_group) * SQUID_RENDER_PIXEL_GROUP;
         uint8_t* drive_row = frame_buffer + (size_t)row * engine->drive_row_bytes;
-        stats->rows_rendered++;
+        count_rendered_row(engine, span, stats);
         bool row_drives_something = squid_render_drive_row_fast(
             tables, target_image_row(engine, target_image, row) + span->first_group * GROUP_IMAGE_BYTES,
             image_row(engine, engine->glass_state, row) + span->first_group * GROUP_IMAGE_BYTES,
@@ -830,11 +837,56 @@ static bool sink_queues_frames(const squid_frame_sink_t* sink) {
     return sink->wait_until_pending && sink->finish;
 }
 
+static int count_dirty_groups(const squid_engine_t* engine) {
+    int groups = 0;
+    for (int row = 0; row < engine->height; row++) {
+        groups += engine->row_spans[row].end_group - engine->row_spans[row].first_group;
+    }
+    return groups;
+}
+
+/*
+ * The longest time to render a run of this update, going by one that rendered
+ * `rows` with `groups` in `render_us`. A later run may have to render every
+ * dirty row. A row costs something, and so does a group, so that takes no more
+ * times as long as there are more rows or more groups, whichever is more.
+ */
+static int64_t longest_render_us(int32_t render_us, int rows, int groups, int dirty_rows, int dirty_groups) {
+    int64_t by_rows = (int64_t)render_us * dirty_rows / rows;
+    int64_t by_groups = (int64_t)render_us * dirty_groups / groups;
+    return by_rows > by_groups ? by_rows : by_groups;
+}
+
+/*
+ * Starts the scan when rendering will keep ahead of it. `render_us` and
+ * `queue_us` are what the run just queued took; it rendered `rows` with
+ * `groups`. Returns true once the scan runs.
+ */
+static bool start_scan_if_ahead(squid_engine_t* engine, const squid_frame_sink_t* sink, int32_t render_us,
+                                int32_t queue_us, int rows, int groups, int64_t* slowest_run_us,
+                                squid_update_stats_t* stats) {
+    if (rows == 0) return false; /* says nothing about the runs to come */
+    int64_t run_us =
+        longest_render_us(render_us, rows, groups, stats->dirty_rows, count_dirty_groups(engine)) + queue_us;
+    if (run_us > *slowest_run_us) *slowest_run_us = run_us;
+    const squid_scan_pace_t pace = {
+        .buffer_count = engine->frame_buffer_count,
+        .frame_us = (int32_t)sink->frame_us,
+        .queue_lead_us = (int32_t)sink->queue_lead_us,
+        .run_us = *slowest_run_us * SQUID_RENDER_DURING_SCAN_PERCENT / 100,
+    };
+    if (!squid_scan_can_start(&engine->plan, stats->frames_rendered, &pace)) return false;
+    if (sink->start(sink->context)) stats->runs_before_start = stats->frames_rendered;
+    return true;
+}
+
 /* Render each planned run once and hand it to the sink (see render_and_scan). */
 static squid_err_t queue_frames(squid_engine_t* engine, const squid_waveform_phases_t* phases,
                               const uint8_t* target_image, bool drive_all_pixels,
                               const squid_frame_sink_t* sink, squid_update_stats_t* stats) {
     bool queueing = sink_queues_frames(sink);
+    bool may_start_scan = queueing && sink->start && sink->frame_us > 0 && engine->clock_us;
+    int64_t slowest_run_us = 0;
     clear_dirty_frame_rows(engine);
     for (int run_index = 0; run_index < engine->plan.run_count; run_index++) {
         const squid_phase_run_t* run = &engine->plan.runs[run_index];
@@ -848,6 +900,8 @@ static squid_err_t queue_frames(squid_engine_t* engine, const squid_waveform_pha
             stats->sink_wait_total_us += (int32_t)(engine_now_us(engine) - wait_start_us);
             if (wait_result != SQUID_OK) return SQUID_ERR_SINK;
         }
+        int rows_before = stats->rows_rendered;
+        engine->groups_rendered = 0;
         int64_t render_start_us = engine_now_us(engine);
         squid_phase_lookup_build(&engine->lookup, phases, run->phase_index);
         squid_phase_tables_build(&engine->tables, &engine->lookup, engine->packing, !drive_all_pixels);
@@ -864,6 +918,15 @@ static squid_err_t queue_frames(squid_engine_t* engine, const squid_waveform_pha
         if (sink_result != SQUID_OK) return SQUID_ERR_SINK;
         stats->frames_rendered++;
         stats->frames_scanned += run->frame_count;
+
+        /* With every buffer queued the sink has started, or does when the engine waits for it. */
+        if (stats->frames_rendered >= engine->frame_buffer_count) may_start_scan = false;
+        if (may_start_scan) {
+            int32_t queue_us = (int32_t)(engine_now_us(engine) - render_start_us) - render_us;
+            may_start_scan = !start_scan_if_ahead(engine, sink, render_us, queue_us,
+                                                  stats->rows_rendered - rows_before, engine->groups_rendered,
+                                                  &slowest_run_us, stats);
+        }
     }
 
     return SQUID_OK;

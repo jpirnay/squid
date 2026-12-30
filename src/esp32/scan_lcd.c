@@ -583,15 +583,17 @@ static void abort_stream(squid_scan_t* scan) {
 }
 
 /*
- * The stream starts as late as possible, so it begins with as many frames
- * ready as there are: when the queue is full, or when someone waits for
- * queued frames (wait_until_pending, finish).
+ * The stream starts when the queue is full, when someone waits for queued
+ * frames (wait_until_pending, finish), or earlier when the engine can keep
+ * ahead with what is queued (scan_sink_start).
  */
 static void start_stream(squid_scan_t* scan);
 
-/* Starts the stream when it is stopped and frames are queued. */
-static void start_stream_if_stopped(squid_scan_t* scan) {
-    if (!scan->stream_running && pending_calls(scan) > 0) start_stream(scan);
+/* Starts the stream when it is stopped and frames are queued; true when it did. */
+static bool start_stream_if_stopped(squid_scan_t* scan) {
+    if (scan->stream_running || pending_calls(scan) == 0) return false;
+    start_stream(scan);
+    return true;
 }
 
 /*
@@ -730,12 +732,24 @@ static squid_err_t scan_sink_finish(void* context) {
     return squid_scan_finish(context);
 }
 
+static bool scan_sink_start(void* context) {
+    return start_stream_if_stopped(context);
+}
+
+/* The DMA reads ahead of the panel, and the interrupt that chooses the next
+ * frame takes a moment. Lines to allow for both, an estimate on the safe side. */
+#define QUEUE_LEAD_EXTRA_LINES 16
+
 squid_frame_sink_t squid_scan_sink(squid_scan_t* scan) {
+    uint32_t lead_lines = (uint32_t)scan->choice_lead_lines + QUEUE_LEAD_EXTRA_LINES;
     squid_frame_sink_t sink = {
         .context = scan,
         .scan_frame = scan_sink_queue,
         .wait_until_pending = scan_sink_wait,
         .finish = scan_sink_finish,
+        .start = scan_sink_start,
+        .frame_us = scan->timing.frame_us,
+        .queue_lead_us = lead_lines * scan->timing.line_ns / 1000,
     };
     return sink;
 }

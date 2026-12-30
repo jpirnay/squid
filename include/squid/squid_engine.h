@@ -48,6 +48,11 @@ extern "C" {
  *                                   queued frame has been scanned and the
  *                                   scan has stopped
  * The engine calls finish at the end of every update, also after an error.
+ *
+ * A queueing sink that waits for more frames before it starts to scan can also
+ * give start, frame_us and queue_lead_us. The engine then calls start as soon
+ * as it can keep ahead of the scan (with squid_engine_config_t.clock_us). The
+ * sink still has to start by itself when it is full or someone waits.
  */
 typedef struct {
     void* context; /**< passed to every function */
@@ -58,6 +63,11 @@ typedef struct {
     squid_err_t (*wait_until_pending)(void* context, int pending_calls_allowed);
     /** Queueing sinks only: ends the stream once everything queued is scanned. */
     squid_err_t (*finish)(void* context);
+    /** Queueing sinks only, optional: starts to scan what is queued. False when it runs already. */
+    bool (*start)(void* context);
+    uint32_t frame_us;      /**< with start: the time one frame takes to scan */
+    uint32_t queue_lead_us; /**< with start: a call comes late when it is queued less than
+                                 this before the call ahead of it ends */
 } squid_frame_sink_t;
 
 /** Most frame buffers an engine rotates through (squid_engine_config_t). */
@@ -210,6 +220,8 @@ typedef struct {
     int32_t render_total_us;       /**< all frames rendered (lookup tables + kernel), summed */
     int32_t render_max_us;         /**< the slowest single frame */
     int32_t sink_wait_total_us;    /**< time spent waiting for the sink to free a frame buffer */
+    int runs_before_start;         /**< runs rendered when the engine started the scan; 0: the sink
+                                        started it by itself */
     int band_copies;               /**< bands copied for the renderer (with a row copier) */
     int32_t copy_wait_total_us;    /**< time the renderer waited for a band copy (with a clock) */
 } squid_update_stats_t;

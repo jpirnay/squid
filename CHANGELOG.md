@@ -11,7 +11,8 @@ First release.
   timing model with checks against the panel's limits, and render kernels in
   plain C and in ESP32-S31 and ESP32-S3 vector instructions.
 - ESP32-S31 scan backend: LCD_CAM, GDMA and MCPWM generate every panel signal
-  without the CPU. Queued frames play back to back at a fixed period.
+  without the CPU. Queued frames play back to back at a fixed period. The scan
+  starts as soon as rendering will keep ahead of it.
 - TPS65185 power chip: power-up and power-down order, fault check, a limit on
   how long the panel stays powered, VCOM off between updates, and VCOM
   calibration.

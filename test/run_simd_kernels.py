@@ -13,24 +13,26 @@ import re
 
 ARCH = Path(__file__).resolve().parents[1] / "src/arch"
 KERNELS = {"squid_simd_render_transitions", "squid_simd_build_transitions"}
+PAIR_KERNEL = "squid_simd_render_pixel_pairs"  # the chips of SQUID_HAS_SIMD_PIXEL_PAIRS (simd.h)
 WORD_MASK = 0xFFFFFFFF
 
 
 class Chip:
     """How the two instruction sets differ."""
 
-    def __init__(self, folder, prefix, first_argument, address_registers):
+    def __init__(self, folder, prefix, first_argument, address_registers, kernels):
         self.folder = folder
         self.prefix = prefix
         self.first_argument = first_argument
         self.address_registers = address_registers
+        self.kernels = kernels
 
 
 CHIPS = [
-    Chip("esp32s3", "ee.", 2, {f"a{index}" for index in range(2, 16)}),
+    Chip("esp32s3", "ee.", 2, {f"a{index}" for index in range(2, 16)}, KERNELS | {PAIR_KERNEL}),
     # x8..x15 and x24..x31 only.
     Chip("esp32s31", "esp.", 0, {f"a{index}" for index in range(6)} |
-         {"s0", "s1", "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6"}),
+         {"s0", "s1", "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6"}, KERNELS),
 ]
 
 
@@ -192,7 +194,7 @@ def main():
     random.seed(31)
     for chip in CHIPS:
         functions = load_functions(chip)
-        assert set(functions) == KERNELS, f"{chip.folder}: {sorted(functions)}"
+        assert set(functions) == chip.kernels, f"{chip.folder}: {sorted(functions)}"
         for _ in range(200):
             block_count = random.randrange(1, 5)
 
@@ -207,6 +209,16 @@ def main():
             output = OUTPUT + 8 * random.randrange(2)
             check(machine, "squid_simd_render_transitions", functions["squid_simd_render_transitions"],
                   (TABLES, FIRST_INPUT, output, block_count), output, expected)
+
+            if PAIR_KERNEL in chip.kernels:
+                image = random_bytes(16 * block_count)
+                tables = [[random.randrange(16) << 4 * pair for _ in range(256)] for pair in range(2)]
+                machine = Machine(chip)
+                machine.write(FIRST_INPUT, image)
+                machine.write(TABLES, from_words([entry for table in tables for entry in table]))
+                expected = [tables[0][image[start]] | tables[1][image[start + 1]] for start in range(0, len(image), 2)]
+                check(machine, PAIR_KERNEL, functions[PAIR_KERNEL], (TABLES, FIRST_INPUT, output, block_count), output,
+                      expected)
 
             target, glass = random_bytes(16 * block_count), random_bytes(16 * block_count)
             machine = Machine(chip)

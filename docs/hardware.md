@@ -211,7 +211,8 @@ auto-vectorizes for these units nor offers intrinsics:
 | `src/arch/esp32s3/`, `src/arch/esp32s31/` | the kernels: one folder per chip, the same function names in each |
 
 The two versions of a kernel use the same registers and steps, so a change to
-one carries over to the other. To support another chip, add a folder and name
+one carries over to the other. (The pixel pair kernel exists for the ESP32-S3
+only.) To support another chip, add a folder and name
 the chip in `simd.h`. Building with `SQUID_USE_SIMD=0` uses the plain C
 kernels everywhere.
 
@@ -243,6 +244,11 @@ glass state in, 32 transition bytes out, in 13 vector instructions. One
 detail: the S31's 32-bit left shift saturates (measured) and the S3's right
 shift copies the sign bit, so the kernel masks before the first and after the
 second.
+
+**Pixel pair kernel** (`render_pixel_pairs_s3.S`): 16 bytes of a 4-bit image in, 8
+bytes of drive codes out, for updates where every pixel starts from one level or
+goes to one. Its two tables hold the codes of both pixels of an image byte, so it
+needs one lookup for two pixels: 24 vector instructions per 32 pixels.
 
 The vector loads ignore the low address bits, and the vector unit cannot
 access RTC (LP) RAM, which the heap can hand out for small blocks. So the

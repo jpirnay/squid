@@ -69,7 +69,9 @@ typedef struct {
  * of it; through the CPU cache those reads stall the render kernel. With a
  * copier, the engine has bands of transition rows copied into a small ring
  * in fast memory (squid_engine_config_t.band_buffer) while it renders the band
- * before, so the kernel reads fast memory only.
+ * before, so the kernel reads fast memory only. A frame that can be rendered
+ * from one image alone (every pixel starts from one level or goes to one) is
+ * read from that image directly.
  *
  * Copies must complete in the order they were started (one DMA channel does).
  * The engine calls begin_frame when no copy is outstanding, then start_copy

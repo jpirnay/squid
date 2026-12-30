@@ -979,6 +979,48 @@ static void test_one_row_target_matches_full_image(void) {
     }
 }
 
+/* Rows are zeroed outside their span when an update first renders them, in
+ * every frame buffer, not only the first. */
+static void test_nothing_is_left_of_a_wider_update(void) {
+    static uint8_t whole_image[IMAGE_BYTES] __attribute__((aligned(16)));
+    static uint8_t part_image[IMAGE_BYTES] __attribute__((aligned(16)));
+    const squid_rect_t part = {.left = 24, .top = 4, .width = 16, .height = 12};
+    for (int buffer_count = 1; buffer_count <= 3; buffer_count++) {
+        squid_engine_config_t config = {
+            .width = PANEL_WIDTH,
+            .height = PANEL_HEIGHT,
+            .packing = SQUID_PACKING_FIRST_PIXEL_HIGH_BITS,
+            .use_transition_buffer = engines_use_transition_buffer,
+            .frame_buffer_count = buffer_count,
+        };
+        apply_band_copier(&config);
+        squid_engine_t* engine = NULL;
+        CHECK_EQUAL_INT(SQUID_OK, squid_engine_create(&config, &engine));
+        recording_sink_t recorder;
+        squid_frame_sink_t sink = recording_sink(&recorder);
+        fill_random_image(whole_image);
+        fill_random_image(part_image);
+        recording_sink_reset(&recorder, config.packing);
+        squid_update_request_t request = make_request(whole_image, SQUID_MODE_GC16);
+        CHECK_EQUAL_INT(SQUID_OK, squid_engine_update(engine, &request, &sink, NULL));
+        recording_sink_reset(&recorder, config.packing);
+        request = make_request(part_image, SQUID_MODE_GC16);
+        request.area = &part;
+        CHECK_EQUAL_INT(SQUID_OK, squid_engine_update(engine, &request, &sink, NULL));
+        CHECK(recorder.frames_received > buffer_count);
+        int driven_outside = 0;
+        for (int row = 0; row < PANEL_HEIGHT; row++) {
+            for (int pixel_index = 0; pixel_index < PANEL_WIDTH; pixel_index++) {
+                bool inside = row >= part.top && row < part.top + part.height && pixel_index >= part.left &&
+                              pixel_index < part.left + part.width;
+                if (!inside && recorder.pixel_was_driven[row][pixel_index]) driven_outside++;
+            }
+        }
+        CHECK_EQUAL_INT(0, driven_outside);
+        squid_engine_destroy(engine);
+    }
+}
+
 static void run_suite(void) {
     RUN_TEST(test_planned_update_matches_unplanned_reference);
     RUN_TEST(test_differential_update_never_drives_unchanged_pixels);
@@ -998,6 +1040,7 @@ static void run_suite(void) {
     RUN_TEST(test_copier_failure_leaves_glass_state_unchanged);
     RUN_TEST(test_copier_never_overfills_the_ring);
     RUN_TEST(test_one_row_target_matches_full_image);
+    RUN_TEST(test_nothing_is_left_of_a_wider_update);
 }
 
 int main(void) {

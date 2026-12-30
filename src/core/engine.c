@@ -12,8 +12,8 @@
  *   - rows with nothing to drive are never rendered (shared all-hold row)
  *   - in each frame, a row is skipped when none of its transitions is driven
  *     in that phase (common in GC16, where phases drive one level at a time)
- *   - a rendered row covers only its changed span; the rest of the row was
- *     zeroed once per update
+ *   - a rendered row covers only its changed span; the rest of the row is
+ *     zeroed when an update first renders the row into a frame buffer
  *   - the kernel works on 8 pixels per step (render_fast.c)
  *
  * SPDX-License-Identifier: MIT
@@ -67,6 +67,10 @@ struct squid_engine {
     /* Rendered frames of drive codes, used in turn (see frame_buffer_count). */
     uint8_t* frame_buffers[SQUID_ENGINE_MAX_FRAME_BUFFERS];
     int frame_buffer_count;
+    /* Per row, a bit for every frame buffer in which this update has zeroed the
+     * row outside its span; and the bit of the buffer being rendered into. */
+    uint8_t* margins_zeroed;
+    uint8_t frame_buffer_bit;
     uint8_t* transition_buffer; /* NULL unless config.use_transition_buffer */
     bool engine_owns_glass_state;
     bool engine_owns_frame_buffer;
@@ -102,6 +106,8 @@ struct squid_engine {
     uint8_t transition_seen[256];
     uint8_t transition_seen_stamp;
 };
+
+_Static_assert(SQUID_ENGINE_MAX_FRAME_BUFFERS <= 8, "margins_zeroed has a bit for every frame buffer");
 
 /* The update area after clamping, in 8-pixel groups horizontally. */
 typedef struct {
@@ -219,6 +225,7 @@ squid_err_t squid_engine_create(const squid_engine_config_t* config, squid_engin
     engine->all_hold_row = allocate_fast((size_t)engine->drive_row_bytes);
     engine->row_spans = allocate_fast(sizeof(*engine->row_spans) * (size_t)config->height);
     engine->row_transitions = allocate_fast(sizeof(*engine->row_transitions) * (size_t)config->height);
+    engine->margins_zeroed = allocate_fast((size_t)config->height);
     if (config->row_copier) {
         engine->row_copier = config->row_copier;
         engine->band_buffer = config->band_buffer;
@@ -231,7 +238,7 @@ squid_err_t squid_engine_create(const squid_engine_config_t* config, squid_engin
     bool allocation_failed = !engine->glass_state || !engine->frame_buffers[0] ||
                              (config->use_transition_buffer && !engine->transition_buffer) ||
                              !engine->frame_row_table || !engine->all_hold_row ||
-                             !engine->row_spans || !engine->row_transitions ||
+                             !engine->row_spans || !engine->row_transitions || !engine->margins_zeroed ||
                              (config->row_copier && !engine->band_jobs);
     if (allocation_failed) {
         squid_engine_destroy(engine);
@@ -251,6 +258,7 @@ void squid_engine_destroy(squid_engine_t* engine) {
     free(engine->all_hold_row);
     free(engine->row_spans);
     free(engine->row_transitions);
+    free(engine->margins_zeroed);
     free(engine->rescheduled_luts);
     free(engine->band_jobs);
     free(engine);
@@ -654,17 +662,21 @@ static squid_err_t plan_frames(squid_engine_t* engine, const squid_waveform_phas
     return squid_frame_plan_build(phases, transitions_present, plan_flags, &engine->plan);
 }
 
-/* Zero the frame-buffer rows that will be rendered, once per update and in
- * every frame buffer, so each frame only has to write the changed span of a
- * row. */
-static void clear_dirty_frame_rows(squid_engine_t* engine) {
-    for (int buffer = 0; buffer < engine->frame_buffer_count; buffer++) {
-        for (int row = 0; row < engine->height; row++) {
-            if (!row_is_dirty(engine, row)) continue;
-            memset(engine->frame_buffers[buffer] + (size_t)row * engine->drive_row_bytes, 0,
-                   (size_t)engine->drive_row_bytes);
-        }
-    }
+/*
+ * The row of the frame buffer being rendered into, ready for its span: what is
+ * outside the span is zero. A row's span is the same in every frame of an
+ * update, so this has to be done once per buffer. Not before the first frame
+ * for all rows at once: most of a page is then zeroed only to be rendered over.
+ */
+static uint8_t* get_row_to_render(squid_engine_t* engine, int row, uint8_t* frame_buffer) {
+    uint8_t* drive_row = frame_buffer + (size_t)row * engine->drive_row_bytes;
+    if (engine->margins_zeroed[row] & engine->frame_buffer_bit) return drive_row;
+    engine->margins_zeroed[row] |= engine->frame_buffer_bit;
+    size_t span_start = (size_t)engine->row_spans[row].first_group * GROUP_DRIVE_BYTES;
+    size_t span_end = (size_t)engine->row_spans[row].end_group * GROUP_DRIVE_BYTES;
+    memset(drive_row, 0, span_start);
+    memset(drive_row + span_end, 0, (size_t)engine->drive_row_bytes - span_end);
+    return drive_row;
 }
 
 /* Microseconds from the engine's clock, or 0 without one. */
@@ -705,7 +717,7 @@ static void render_row_from_transitions(squid_engine_t* engine, const squid_phas
                                         int row, const uint8_t* transition_row,
                                         uint8_t* frame_buffer, squid_update_stats_t* stats) {
     const row_span_t* span = &engine->row_spans[row];
-    uint8_t* drive_row = frame_buffer + (size_t)row * engine->drive_row_bytes;
+    uint8_t* drive_row = get_row_to_render(engine, row, frame_buffer);
     squid_render_transitions_span(tables, transition_row, drive_row,
                                 span->first_group * SQUID_RENDER_PIXEL_GROUP,
                                 span->end_group * SQUID_RENDER_PIXEL_GROUP);
@@ -810,7 +822,7 @@ static squid_err_t render_frame(squid_engine_t* engine, const squid_phase_tables
         }
         const row_span_t* span = &engine->row_spans[row];
         int span_pixels = (span->end_group - span->first_group) * SQUID_RENDER_PIXEL_GROUP;
-        uint8_t* drive_row = frame_buffer + (size_t)row * engine->drive_row_bytes;
+        uint8_t* drive_row = get_row_to_render(engine, row, frame_buffer);
         stats->rows_rendered++;
         bool row_drives_something = squid_render_drive_row_fast(
             tables, target_image_row(engine, target_image, row) + span->first_group * GROUP_IMAGE_BYTES,
@@ -835,7 +847,7 @@ static squid_err_t queue_frames(squid_engine_t* engine, const squid_waveform_pha
                               const uint8_t* target_image, bool drive_all_pixels,
                               const squid_frame_sink_t* sink, squid_update_stats_t* stats) {
     bool queueing = sink_queues_frames(sink);
-    clear_dirty_frame_rows(engine);
+    memset(engine->margins_zeroed, 0, (size_t)engine->height);
     for (int run_index = 0; run_index < engine->plan.run_count; run_index++) {
         const squid_phase_run_t* run = &engine->plan.runs[run_index];
         int buffer_index = run_index % engine->frame_buffer_count;
@@ -851,6 +863,7 @@ static squid_err_t queue_frames(squid_engine_t* engine, const squid_waveform_pha
         int64_t render_start_us = engine_now_us(engine);
         squid_phase_lookup_build(&engine->lookup, phases, run->phase_index);
         squid_phase_tables_build(&engine->tables, &engine->lookup, engine->packing, !drive_all_pixels);
+        engine->frame_buffer_bit = (uint8_t)(1u << buffer_index);
         squid_err_t render_result = render_frame(engine, &engine->tables, target_image,
                                                engine->frame_buffers[buffer_index], stats);
         if (render_result != SQUID_OK) return render_result;

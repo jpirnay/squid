@@ -161,6 +161,15 @@ run's repeat count. Per frame, a row is rendered only if it is dirty **and**
 one of its transitions is driven in this phase. Every other row points at one
 shared row of zeros. On a page of text most rows are skipped in most frames.
 
+An update that drives every pixel often starts from one level or goes to one: a
+picture on a white panel, or the pass that clears it. The other image alone
+then says what each pixel does, and the frame is rendered from its 4-bit rows,
+two pixels per table lookup. That reads half the bytes of the transition
+buffer. With a transition buffer this is done only on chips that have an
+assembly kernel for it (the ESP32-S3). Without one it is done on every chip, in
+plain C where there is no such kernel. The ESP32-S31 has not been measured
+with it. A band copier is not used for such a frame.
+
 The engine renders ahead into up to four frame buffers (three is a good
 choice with a queueing sink).
 While the hardware scans one frame, the CPU renders the next. When all

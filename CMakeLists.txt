@@ -25,6 +25,7 @@ set(SQUID_CORE_SOURCES
 # One folder per chip; each file is empty on the other chips.
 set(SQUID_SIMD_SOURCES
     src/arch/esp32s3/build_transitions_s3.S
+    src/arch/esp32s3/render_pixel_pairs_s3.S
     src/arch/esp32s3/render_transitions_s3.S
     src/arch/esp32s31/build_transitions_s31.S
     src/arch/esp32s31/render_transitions_s31.S

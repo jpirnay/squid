@@ -2,7 +2,8 @@
  * SQUID on-target kernel check and benchmark.
  *
  * 1. Checks that every kernel gives exactly the reference kernel's bytes on
- *    this CPU (random rows, both packings, both hold rules).
+ *    this CPU (random rows, both packings, both hold rules; those that render
+ *    from one image with every level on the other side).
  * 2. Counts CPU cycles per 1216-pixel row for each kernel.
  * Prints results on the console; touches no display hardware.
  *
@@ -105,6 +106,45 @@ static uint32_t cycles_per_row(kernel_t kernel) {
     return (esp_cpu_get_cycle_count() - start) / repetitions;
 }
 
+/* ---- the pixel pair kernels: rendering from one image ---- */
+
+static squid_pixel_pair_tables_t pair_tables;
+
+static void run_pair_kernel(bool vector) {
+    if (vector) {
+        squid_render_pixel_pairs_vector(&pair_tables, target_row, test_row, ROW_WIDTH / SQUID_VECTOR_PIXEL_BLOCK);
+    } else {
+        squid_render_pixel_pairs_scalar(&pair_tables, target_row, test_row, ROW_WIDTH);
+    }
+}
+
+static void check_and_time_pair_kernel(const squid_waveform_phases_t* phases, bool vector) {
+    int mismatches = 0;
+    for (int trial = 0; trial < 4 * SQUID_LEVEL_COUNT; trial++) {
+        squid_code_packing_t packing = (squid_code_packing_t)(trial & 1);
+        bool level_is_target = (trial & 2) != 0;
+        uint8_t level = (uint8_t)(trial / 4);
+        make_rows(100);
+        memset(glass_row, level * 0x11, sizeof(glass_row)); /* the other side */
+        squid_build_transition_row(level_is_target ? glass_row : target_row,
+                                   level_is_target ? target_row : glass_row, transition_row, ROW_WIDTH);
+        squid_phase_lookup_build(&lookup, phases,
+                                 (int)(next_random() % (uint32_t)squid_waveform_phase_count(phases)));
+        squid_render_drive_row(&lookup, transition_row, reference_row, ROW_WIDTH, packing, false);
+        squid_pixel_pair_tables_build(&pair_tables, &lookup, packing, level, level_is_target);
+        memset(test_row, 0x5A, sizeof(test_row));
+        run_pair_kernel(vector);
+        if (memcmp(reference_row, test_row, sizeof(test_row)) != 0) mismatches++;
+    }
+    const int repetitions = 200;
+    uint32_t start = esp_cpu_get_cycle_count();
+    for (int repetition = 0; repetition < repetitions; repetition++) run_pair_kernel(vector);
+    uint32_t cycles = (esp_cpu_get_cycle_count() - start) / repetitions;
+    printf("check %-18s: %s (%d of %d rows differ), %lu cycles (%.2f/px)\n",
+           vector ? "pixel pairs (PIE)" : "pixel pairs (C)", mismatches ? "FAIL" : "ok", mismatches,
+           4 * SQUID_LEVEL_COUNT, (unsigned long)cycles, (double)cycles / ROW_WIDTH);
+}
+
 static void measure(const squid_waveform_phases_t* phases, int change_percent) {
     make_rows(change_percent);
     squid_phase_lookup_build(&lookup, phases, 30);
@@ -130,6 +170,8 @@ void app_main(void) {
     measure(gc16, 100);
     measure(gc16, 20);
     measure(gc16, 2);
+    check_and_time_pair_kernel(gc16, false);
+    if (squid_pixel_pair_kernel_available()) check_and_time_pair_kernel(gc16, true);
     printf("row scan time at 17 us/line = %d cycles\n", 17 * CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
     run_frame_bench();
 }

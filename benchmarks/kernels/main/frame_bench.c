@@ -931,9 +931,14 @@ void run_frame_bench(void) {
 
     const uint32_t frame_scan_us = 11747;
     squid_rect_t box = {.left = 500, .top = 400, .width = 200, .height = 120};
+    squid_rect_t column = {.left = 600, .top = 0, .width = 16, .height = PANEL_HEIGHT};
     printf("\nwhole updates, all buffers in PSRAM:\n");
     measure_update("GC16 full, random grays", paint_random_grays, paint_random_grays,
                    SQUID_MODE_GC16, SQUID_UPDATE_DRIVE_ALL_PIXELS, NULL, frame_scan_us);
+    measure_update("GC16 full, white -> random grays", paint_white, paint_random_grays,
+                   SQUID_MODE_GC16, SQUID_UPDATE_DRIVE_ALL_PIXELS, NULL, frame_scan_us);
+    measure_update("GC16 diff, 16 pixels wide, grays", paint_white, paint_random_grays,
+                   SQUID_MODE_GC16, 0, &column, frame_scan_us);
     measure_update("GC16 full, text page -> text page", paint_text_page, paint_text_page,
                    SQUID_MODE_GC16, SQUID_UPDATE_DRIVE_ALL_PIXELS, NULL, frame_scan_us);
     measure_update("GL16 diff, text page -> text page", paint_text_page, paint_text_page,

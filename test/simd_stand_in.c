@@ -34,6 +34,17 @@ void squid_simd_render_transitions(const uint32_t* gather_tables, const uint8_t*
     }
 }
 
+void squid_simd_render_pixel_pairs(const uint32_t* pair_tables, const uint8_t* image_row,
+                                   uint8_t* drive_row, int block_count) {
+    require(block_count > 0, "no blocks");
+    require(is_aligned(image_row, 16), "a misaligned image");
+    require(is_aligned(drive_row, 8), "a misaligned drive row");
+    for (int byte_index = 0; byte_index < block_count * SQUID_VECTOR_PIXEL_BLOCK / 4; byte_index++) {
+        drive_row[byte_index] = (uint8_t)(pair_tables[image_row[2 * byte_index]] |
+                                          pair_tables[256 + image_row[2 * byte_index + 1]]);
+    }
+}
+
 void squid_simd_build_transitions(const uint8_t* target, const uint8_t* glass, uint8_t* transitions,
                                   int block_count, const uint32_t* nibble_masks) {
     require(block_count > 0, "no blocks");

@@ -12,9 +12,11 @@
  *   - rows with nothing to drive are never rendered (shared all-hold row)
  *   - in each frame, a row is skipped when none of its transitions is driven
  *     in that phase (common in GC16, where phases drive one level at a time)
- *   - a rendered row covers only its changed span; the rest of the row was
- *     zeroed once per update
+ *   - a rendered row covers only its changed span; the rest of the row is
+ *     zeroed when an update first renders the row into a frame buffer
  *   - the kernel works on 8 pixels per step (render_fast.c)
+ *   - when every pixel starts from one level, or goes to one, a frame is
+ *     rendered from the other image alone (find_pair_image)
  *
  * SPDX-License-Identifier: MIT
  */
@@ -67,6 +69,10 @@ struct squid_engine {
     /* Rendered frames of drive codes, used in turn (see frame_buffer_count). */
     uint8_t* frame_buffers[SQUID_ENGINE_MAX_FRAME_BUFFERS];
     int frame_buffer_count;
+    /* Per row, a bit for every frame buffer in which this update has zeroed the
+     * row outside its span; and the bit of the buffer being rendered into. */
+    uint8_t* margins_zeroed;
+    uint8_t frame_buffer_bit;
     uint8_t* transition_buffer; /* NULL unless config.use_transition_buffer */
     bool engine_owns_glass_state;
     bool engine_owns_frame_buffer;
@@ -80,6 +86,14 @@ struct squid_engine {
     squid_frame_plan_t plan;      /* about 1 KB */
     squid_phase_lookup_t lookup;  /* 256 bytes */
     squid_phase_tables_t tables;  /* about 5 KB */
+
+    /* The update running drives every pixel from or to `pair_level`: frames are
+     * rendered from the rows of pair_image alone (find_pair_image). Else NULL. */
+    const uint8_t* pair_image;
+    size_t pair_row_stride;
+    uint8_t pair_level;
+    bool pair_level_is_target;
+    squid_pixel_pair_tables_t pair_tables; /* 2 KB */
 
     /* The table rebuilt for SQUID_UPDATE_START_ALL_TRANSITIONS_AT_ONCE: 64 bytes
      * per phase, grown when a longer table needs it. */
@@ -102,6 +116,8 @@ struct squid_engine {
     uint8_t transition_seen[256];
     uint8_t transition_seen_stamp;
 };
+
+_Static_assert(SQUID_ENGINE_MAX_FRAME_BUFFERS <= 8, "margins_zeroed has a bit for every frame buffer");
 
 /* The update area after clamping, in 8-pixel groups horizontally. */
 typedef struct {
@@ -219,6 +235,7 @@ squid_err_t squid_engine_create(const squid_engine_config_t* config, squid_engin
     engine->all_hold_row = allocate_fast((size_t)engine->drive_row_bytes);
     engine->row_spans = allocate_fast(sizeof(*engine->row_spans) * (size_t)config->height);
     engine->row_transitions = allocate_fast(sizeof(*engine->row_transitions) * (size_t)config->height);
+    engine->margins_zeroed = allocate_fast((size_t)config->height);
     if (config->row_copier) {
         engine->row_copier = config->row_copier;
         engine->band_buffer = config->band_buffer;
@@ -231,7 +248,7 @@ squid_err_t squid_engine_create(const squid_engine_config_t* config, squid_engin
     bool allocation_failed = !engine->glass_state || !engine->frame_buffers[0] ||
                              (config->use_transition_buffer && !engine->transition_buffer) ||
                              !engine->frame_row_table || !engine->all_hold_row ||
-                             !engine->row_spans || !engine->row_transitions ||
+                             !engine->row_spans || !engine->row_transitions || !engine->margins_zeroed ||
                              (config->row_copier && !engine->band_jobs);
     if (allocation_failed) {
         squid_engine_destroy(engine);
@@ -251,6 +268,7 @@ void squid_engine_destroy(squid_engine_t* engine) {
     free(engine->all_hold_row);
     free(engine->row_spans);
     free(engine->row_transitions);
+    free(engine->margins_zeroed);
     free(engine->rescheduled_luts);
     free(engine->band_jobs);
     free(engine);
@@ -654,17 +672,21 @@ static squid_err_t plan_frames(squid_engine_t* engine, const squid_waveform_phas
     return squid_frame_plan_build(phases, transitions_present, plan_flags, &engine->plan);
 }
 
-/* Zero the frame-buffer rows that will be rendered, once per update and in
- * every frame buffer, so each frame only has to write the changed span of a
- * row. */
-static void clear_dirty_frame_rows(squid_engine_t* engine) {
-    for (int buffer = 0; buffer < engine->frame_buffer_count; buffer++) {
-        for (int row = 0; row < engine->height; row++) {
-            if (!row_is_dirty(engine, row)) continue;
-            memset(engine->frame_buffers[buffer] + (size_t)row * engine->drive_row_bytes, 0,
-                   (size_t)engine->drive_row_bytes);
-        }
-    }
+/*
+ * The row of the frame buffer being rendered into, ready for its span: what is
+ * outside the span is zero. A row's span is the same in every frame of an
+ * update, so this has to be done once per buffer. Not before the first frame
+ * for all rows at once: most of a page is then zeroed only to be rendered over.
+ */
+static uint8_t* get_row_to_render(squid_engine_t* engine, int row, uint8_t* frame_buffer) {
+    uint8_t* drive_row = frame_buffer + (size_t)row * engine->drive_row_bytes;
+    if (engine->margins_zeroed[row] & engine->frame_buffer_bit) return drive_row;
+    engine->margins_zeroed[row] |= engine->frame_buffer_bit;
+    size_t span_start = (size_t)engine->row_spans[row].first_group * GROUP_DRIVE_BYTES;
+    size_t span_end = (size_t)engine->row_spans[row].end_group * GROUP_DRIVE_BYTES;
+    memset(drive_row, 0, span_start);
+    memset(drive_row + span_end, 0, (size_t)engine->drive_row_bytes - span_end);
+    return drive_row;
 }
 
 /* Microseconds from the engine's clock, or 0 without one. */
@@ -705,7 +727,7 @@ static void render_row_from_transitions(squid_engine_t* engine, const squid_phas
                                         int row, const uint8_t* transition_row,
                                         uint8_t* frame_buffer, squid_update_stats_t* stats) {
     const row_span_t* span = &engine->row_spans[row];
-    uint8_t* drive_row = frame_buffer + (size_t)row * engine->drive_row_bytes;
+    uint8_t* drive_row = get_row_to_render(engine, row, frame_buffer);
     squid_render_transitions_span(tables, transition_row, drive_row,
                                 span->first_group * SQUID_RENDER_PIXEL_GROUP,
                                 span->end_group * SQUID_RENDER_PIXEL_GROUP);
@@ -791,6 +813,61 @@ static squid_err_t render_frame_banded(squid_engine_t* engine, const squid_phase
     return SQUID_OK;
 }
 
+/* The only level in `levels` (a bit per level), or -1 when it has several. */
+static int get_only_level(uint32_t levels) {
+    for (int level = 0; level < SQUID_LEVEL_COUNT; level++) {
+        if (levels == 1u << level) return level;
+    }
+    return -1;
+}
+
+/*
+ * Sets pair_image when every transition of the update has the same current level
+ * or the same target level, and rendering from the other image is the faster
+ * way: always without a transition buffer, else only with the assembly kernel,
+ * which must be able to read the image.
+ * An update that leaves unchanged pixels alone never qualifies: its transitions
+ * say nothing about those, and they lie among the changed ones.
+ */
+static void find_pair_image(squid_engine_t* engine, const uint8_t* target_image, bool drive_all_pixels,
+                            const squid_transition_set_t* transitions_present) {
+    engine->pair_image = NULL;
+    if (!drive_all_pixels) return;
+    uint32_t target_levels = 0;
+    uint32_t current_levels = 0;
+    for (int transition = 0; transition < 256; transition++) {
+        if (!squid_transition_set_contains(transitions_present, (uint8_t)transition)) continue;
+        target_levels |= 1u << squid_transition_target((uint8_t)transition);
+        current_levels |= 1u << squid_transition_current((uint8_t)transition);
+    }
+    int level = get_only_level(current_levels);
+    bool level_is_target = level < 0;
+    if (level_is_target) level = get_only_level(target_levels);
+    if (level < 0) return;
+    const uint8_t* image = level_is_target ? engine->glass_state : target_image;
+    if (engine->transition_buffer &&
+        !(squid_pixel_pair_kernel_available() && squid_vector_kernel_can_access(image))) {
+        return;
+    }
+    engine->pair_image = image;
+    engine->pair_row_stride = level_is_target ? (size_t)engine->image_row_bytes : engine->target_row_stride;
+    engine->pair_level = (uint8_t)level;
+    engine->pair_level_is_target = level_is_target;
+}
+
+/* Renders the dirty span of `row` from pair_image. */
+static void render_row_from_pairs(squid_engine_t* engine, int row, uint8_t* frame_buffer,
+                                  squid_update_stats_t* stats) {
+    const row_span_t* span = &engine->row_spans[row];
+    uint8_t* drive_row = get_row_to_render(engine, row, frame_buffer);
+    squid_render_pixel_pairs_span(&engine->pair_tables,
+                                  engine->pair_image + (size_t)row * engine->pair_row_stride, drive_row,
+                                  span->first_group * SQUID_RENDER_PIXEL_GROUP,
+                                  span->end_group * SQUID_RENDER_PIXEL_GROUP);
+    engine->frame_row_table[row] = drive_row;
+    stats->rows_rendered++;
+}
+
 /*
  * Renders one frame into `frame_buffer` and points frame_row_table at its
  * rows. Rows that drive nothing in this phase point at the shared all-hold
@@ -799,9 +876,15 @@ static squid_err_t render_frame_banded(squid_engine_t* engine, const squid_phase
 static squid_err_t render_frame(squid_engine_t* engine, const squid_phase_tables_t* tables,
                               const uint8_t* target_image, uint8_t* frame_buffer,
                               squid_update_stats_t* stats) {
-    if (engine->row_copier) return render_frame_banded(engine, tables, frame_buffer, stats);
+    if (engine->row_copier && !engine->pair_image) {
+        return render_frame_banded(engine, tables, frame_buffer, stats);
+    }
     for (int row = 0; row < engine->height; row++) {
         if (!row_needs_render(engine, tables, row, stats)) continue;
+        if (engine->pair_image) {
+            render_row_from_pairs(engine, row, frame_buffer, stats);
+            continue;
+        }
         if (engine->transition_buffer) {
             render_row_from_transitions(engine, tables, row,
                                         engine->transition_buffer + (size_t)row * engine->width,
@@ -810,7 +893,7 @@ static squid_err_t render_frame(squid_engine_t* engine, const squid_phase_tables
         }
         const row_span_t* span = &engine->row_spans[row];
         int span_pixels = (span->end_group - span->first_group) * SQUID_RENDER_PIXEL_GROUP;
-        uint8_t* drive_row = frame_buffer + (size_t)row * engine->drive_row_bytes;
+        uint8_t* drive_row = get_row_to_render(engine, row, frame_buffer);
         stats->rows_rendered++;
         bool row_drives_something = squid_render_drive_row_fast(
             tables, target_image_row(engine, target_image, row) + span->first_group * GROUP_IMAGE_BYTES,
@@ -835,7 +918,7 @@ static squid_err_t queue_frames(squid_engine_t* engine, const squid_waveform_pha
                               const uint8_t* target_image, bool drive_all_pixels,
                               const squid_frame_sink_t* sink, squid_update_stats_t* stats) {
     bool queueing = sink_queues_frames(sink);
-    clear_dirty_frame_rows(engine);
+    memset(engine->margins_zeroed, 0, (size_t)engine->height);
     for (int run_index = 0; run_index < engine->plan.run_count; run_index++) {
         const squid_phase_run_t* run = &engine->plan.runs[run_index];
         int buffer_index = run_index % engine->frame_buffer_count;
@@ -851,6 +934,11 @@ static squid_err_t queue_frames(squid_engine_t* engine, const squid_waveform_pha
         int64_t render_start_us = engine_now_us(engine);
         squid_phase_lookup_build(&engine->lookup, phases, run->phase_index);
         squid_phase_tables_build(&engine->tables, &engine->lookup, engine->packing, !drive_all_pixels);
+        if (engine->pair_image) {
+            squid_pixel_pair_tables_build(&engine->pair_tables, &engine->lookup, engine->packing,
+                                          engine->pair_level, engine->pair_level_is_target);
+        }
+        engine->frame_buffer_bit = (uint8_t)(1u << buffer_index);
         squid_err_t render_result = render_frame(engine, &engine->tables, target_image,
                                                engine->frame_buffers[buffer_index], stats);
         if (render_result != SQUID_OK) return render_result;
@@ -973,6 +1061,7 @@ squid_err_t squid_engine_update(squid_engine_t* engine, const squid_update_reque
             return plan_result;
         }
         stats.skipped_phases = engine->plan.skipped_leading_phases;
+        find_pair_image(engine, request->target_image, drive_all_pixels, &transitions_present);
         stats.planning_us = (int32_t)(engine_now_us(engine) - planning_start_us);
 
         squid_err_t scan_result = render_and_scan(engine, phases, request->target_image,

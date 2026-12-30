@@ -51,6 +51,8 @@ struct squid_scan {
     int data_line_count;     /* lead-in hold lines, panel rows, trailing hold lines */
     int leading_hold_lines;  /* all-hold lines between SPV and the first row */
     int trailing_hold_lines; /* all-hold lines after the last row */
+    int choice_lead_lines;   /* lines from the choice of the next frame to the end of the one
+                                playing; set by the feed */
 
     /* MCPWM: CKV */
     mcpwm_timer_handle_t gate_clock_timer;

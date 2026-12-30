@@ -299,6 +299,7 @@ squid_err_t squid_scan_feed_create(squid_scan_t* scan) {
      * frame points its rows elsewhere. */
     feed->decision_line =
         scan->leading_hold_lines + scan->config.panel->height * DECISION_POINT_PERCENT_OF_ROWS / 100;
+    scan->choice_lead_lines = scan->data_line_count - feed->decision_line;
     for (int line = 0; line < scan->data_line_count; line++) {
         line_mounts[line].buffer = feed->hold_row;
         line_mounts[line].buffer_alignment = ROW_ADDRESS_ALIGNMENT;

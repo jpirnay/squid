@@ -231,7 +231,7 @@ does this by rewriting the link at the end of the current list:
 ```mermaid
 stateDiagram-v2
     [*] --> Stopped
-    Stopped --> PlayingFrame: queue full, or the task waits<br/>(wait_until_pending, finish)
+    Stopped --> PlayingFrame: queue full, the task waits<br/>(wait_until_pending, finish),<br/>or the engine can keep ahead
     PlayingFrame --> PlayingFrame: decision point:<br/>repeats left, or next frame queued
     PlayingFrame --> PlayingFiller: decision point:<br/>nothing queued in time (late_frames + 1)
     PlayingFiller --> PlayingFrame: decision point:<br/>next frame queued
@@ -261,9 +261,12 @@ frame of holds instead of pausing. A filler frame delays the update by one
 frame, but it keeps the frame period exact: no pixel is driven for longer
 than one frame. `squid_scan_stats_t.late_frames` counts fillers.
 
-The stream starts as late as possible: when all three slots are full, or when
-the task first waits. That way it begins with as many frames ready as there
-are.
+The stream starts when all three slots are full, when the task first waits, or
+when the engine starts it: with the frames queued so far, and the time they
+took to render, it works out whether every later frame will be queued in time
+(`src/core/scan_start.h`). Where one of the first runs repeats its frame, one
+or two rendered frames are often enough. The engine counts rendering as half
+as long again while the scan reads the same memory.
 
 ```mermaid
 sequenceDiagram

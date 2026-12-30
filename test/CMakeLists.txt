@@ -8,6 +8,7 @@ set(SQUID_TESTS
     test_waveform
     test_pixels
     test_plan
+    test_scan_start
     test_engine
     test_timing
     test_sim_output

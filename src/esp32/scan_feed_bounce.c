@@ -275,6 +275,7 @@ static squid_err_t create_ring(squid_scan_t* scan) {
         ESP_LOGE(TAG, "%d lines do not fit the bounce ring", scan->data_line_count);
         return SQUID_ERR_ARG;
     }
+    scan->choice_lead_lines = BLOCK_COUNT * feed->block_lines;
     feed->ring.block_count = BLOCK_COUNT;
     feed->ring.block_us = (uint32_t)feed->block_lines * scan->timing.line_ns / 1000u;
 

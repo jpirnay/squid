@@ -39,6 +39,9 @@ static const char* TAG = "squid_display";
 #define PLAUSIBLE_MIN_CELSIUS (-20)
 #define PLAUSIBLE_MAX_CELSIUS 70
 
+/* squid_display_rest() asks whether to go on after so many frames. */
+#define REST_STEP_FRAMES 4
+
 #define BUFFER_ALIGNMENT 16
 /* The longest data cache line of the supported chips. */
 #define CACHE_LINE_BYTES_MAX 64
@@ -62,6 +65,9 @@ struct squid_display {
     uint8_t* frame_buffer;
     uint8_t* transition_buffer;
     uint8_t* white_row;         /* target of a clearing pass, 4 bits per pixel */
+
+    int rest_frames;          /* owed to the panel (squid_panel_care_t); 0: none */
+    int updates_without_rest; /* updates that drove neighbours since the last whole rest */
 
     bool needs_full;  /* the next update drives every pixel */
     bool needs_clear; /* the next update clears to white first */
@@ -174,17 +180,49 @@ static squid_err_t run_pass(squid_display_t* display, const uint8_t* image, cons
     return squid_engine_update(display->engine, &request, &sink, stats);
 }
 
+/* A pass that leaves unchanged pixels alone, with what the board's panel needs
+ * beside the table (squid_board_t.get_panel_care). */
+static squid_err_t run_changes_pass(squid_display_t* display, const uint8_t* image, const squid_waveform_t* waveform,
+                                    int mode, unsigned flags, squid_update_stats_t* stats) {
+    const squid_board_t* board = display->board;
+    if (!board->get_panel_care) return run_pass(display, image, waveform, mode, flags, stats);
+    const squid_frame_sink_t sink = squid_scan_sink(display->scan);
+    squid_update_request_t request = {
+        .target_image = image,
+        .waveform = waveform,
+        .mode = mode,
+        .temperature_celsius = panel_temperature(display),
+        .flags = flags,
+    };
+    squid_panel_care_t care = {0};
+    const squid_panel_care_request_t care_request = {
+        .mode = mode,
+        .temperature_celsius = request.temperature_celsius,
+        .phases = squid_waveform_find_phases(waveform, mode, request.temperature_celsius),
+    };
+    if (care_request.phases) board->get_panel_care(board->context, &care_request, &care);
+    const bool rest_overdue =
+        care.updates_without_rest_max && display->updates_without_rest >= care.updates_without_rest_max;
+    if (!rest_overdue) request.neighbours = &care.neighbours;
+    squid_err_t result = squid_engine_update(display->engine, &request, &sink, stats);
+    if (stats->neighbours_driven && care.rest_frames) {
+        display->rest_frames = care.rest_frames;
+        display->updates_without_rest++;
+    }
+    return result;
+}
+
 static squid_err_t run_refresh(squid_display_t* display, const uint8_t* image, squid_refresh_t refresh,
                                squid_update_stats_t* stats) {
     const squid_display_waveforms_t* waveforms = &display->waveforms;
     switch (refresh) {
         case SQUID_REFRESH_FAST:
-            return run_pass(display, image, waveforms->fast, SQUID_MODE_DU, 0, stats);
+            return run_changes_pass(display, image, waveforms->fast, SQUID_MODE_DU, 0, stats);
         case SQUID_REFRESH_PARTIAL:
             /* Unchanged pixels are left alone, so delayed starts have nothing to
              * line up with: all transitions start at once. */
-            return run_pass(display, image, waveforms->partial, SQUID_MODE_GC16,
-                            SQUID_UPDATE_START_ALL_TRANSITIONS_AT_ONCE, stats);
+            return run_changes_pass(display, image, waveforms->partial, SQUID_MODE_GC16,
+                                    SQUID_UPDATE_START_ALL_TRANSITIONS_AT_ONCE, stats);
         case SQUID_REFRESH_FULL:
             return run_pass(display, image, waveforms->full, SQUID_MODE_GC16, SQUID_UPDATE_DRIVE_ALL_PIXELS,
                             stats);
@@ -254,6 +292,27 @@ squid_err_t squid_display_update(squid_display_t* display, const uint8_t* image,
     stats.temperature_celsius = display->temperature_celsius;
     if (stats_out) *stats_out = stats;
     return result;
+}
+
+bool squid_display_rest(squid_display_t* display, squid_keep_going_t keep_going, void* context) {
+    if (!display) return true;
+    xSemaphoreTake(display->power_lock, portMAX_DELAY);
+    if (display->rest_frames && display->powered && power_on_locked(display) == SQUID_OK) {
+        const squid_frame_sink_t sink = squid_scan_sink(display->scan);
+        squid_err_t result = SQUID_OK;
+        int frames_left = display->rest_frames;
+        while (result == SQUID_OK && frames_left > 0 && (!keep_going || keep_going(context))) {
+            int frames = frames_left < REST_STEP_FRAMES ? frames_left : REST_STEP_FRAMES;
+            result = squid_engine_hold(display->engine, &sink, frames);
+            frames_left -= frames;
+        }
+        /* A failed one drove nothing: the image is as good as before. */
+        if (result == SQUID_OK && frames_left <= 0) display->rest_frames = display->updates_without_rest = 0;
+        hold_or_power_off_locked(display, true);
+    }
+    bool done = display->rest_frames == 0;
+    xSemaphoreGive(display->power_lock);
+    return done;
 }
 
 squid_err_t squid_display_set_glass(squid_display_t* display, const uint8_t* image) {

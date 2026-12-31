@@ -5,6 +5,7 @@
  */
 #pragma once
 
+#include "squid_engine.h"
 #include "squid_power.h"
 #include "squid_scan.h"
 #include "squid_timing.h"
@@ -21,6 +22,25 @@ typedef struct {
     const squid_waveform_t* partial; /**< its GC16, for SQUID_REFRESH_PARTIAL; NULL: `full` */
     const squid_waveform_t* fast;    /**< its DU, for SQUID_REFRESH_FAST; NULL: `full` */
 } squid_display_waveforms_t;
+
+/** What the display tells the board before a FAST or PARTIAL update
+ * (squid_board_t.get_panel_care). */
+typedef struct {
+    int mode;                              /**< SQUID_MODE_* of the update */
+    int temperature_celsius;               /**< the table was chosen for this */
+    const squid_waveform_phases_t* phases; /**< the table it drives with (squid_waveform.h reads it) */
+} squid_panel_care_request_t;
+
+/** What a panel needs beside its tables. All zero: nothing. */
+typedef struct {
+    squid_neighbour_drive_t neighbours; /**< for this update; `frames` or `reach` 0: none */
+    /** Frames at 0 V, with VCOM on, that the panel is owed after an update that
+     * drove neighbours: squid_display_rest() scans them. 0: none. */
+    uint16_t rest_frames;
+    /** After so many such updates without a whole rest, neighbours are left
+     * alone until there was one. 0: no limit. */
+    uint8_t updates_without_rest_max;
+} squid_panel_care_t;
 
 /**
  * A board: how its panel is wired, powered and driven. Meant to be a constant
@@ -54,6 +74,10 @@ typedef struct squid_board {
      * Called with the panel powered. Without it, or until a reading succeeds,
      * 25 °C is assumed; after that a failed reading keeps the last good one. */
     squid_err_t (*read_temperature)(void* context, int* celsius_out);
+    /** Optional. Called before each SQUID_REFRESH_FAST and _PARTIAL: what this
+     * panel needs in that update beside the table's drive, and after it.
+     * `care_out` comes all zero. Without it nothing is added to any update. */
+    void (*get_panel_care)(void* context, const squid_panel_care_request_t* request, squid_panel_care_t* care_out);
 } squid_board_t;
 
 #ifdef __cplusplus

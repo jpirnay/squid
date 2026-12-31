@@ -40,6 +40,20 @@
 #define GROUP_DRIVE_BYTES (SQUID_RENDER_PIXEL_GROUP / 4)
 
 
+/* squid_neighbour_drive_t: the rows in reach of one row, at most. */
+#define NEAR_ROWS_MAX (2 * SQUID_NEIGHBOUR_REACH_MAX + 1)
+/* What turns the transition of a pixel that keeps the neighbours' level into the
+ * index that stands for "neighbour" in such an update: for black 14 -> 1, for
+ * white 1 -> 14, which text does not make. An update that does make it is
+ * analyzed again without neighbours. */
+#define NEIGHBOUR_TRANSITION_BITS 0x1E
+
+/* Words of a row of bits, one bit per pixel: [first, end). */
+typedef struct {
+    int first;
+    int end;
+} word_range_t;
+
 /* Per-row result of the analysis pass. Groups are 8-pixel groups. */
 typedef struct {
     uint16_t first_group; /* first group that needs driving */
@@ -96,6 +110,18 @@ struct squid_engine {
     int band_rows;
     int band_slots;
     band_job_t* band_jobs; /* at most one per band of the panel */
+
+    /* squid_neighbour_drive_t, allocated by the first update that has one. One
+     * bit per pixel each: the last rows compared, set within reach (columns) of
+     * a pixel with neighbours to drive, and the pixels of the row being
+     * finished that are within reach of one. Only the words in the ranges
+     * beside them are filled. */
+    const squid_neighbour_drive_t* neighbours; /* of the update running */
+    uint32_t* near_rows;
+    word_range_t near_row_words[NEAR_ROWS_MAX];
+    uint32_t* near_pixels;
+    word_range_t near_pixel_words;
+    uint32_t neighbour_level; /* the neighbours' level, in all 8 pixels of an image word */
 
     /* Analysis scratch: transition_seen[index] == transition_seen_stamp marks
      * an index seen in the current row (collect_row_transitions). */
@@ -252,6 +278,8 @@ void squid_engine_destroy(squid_engine_t* engine) {
     free(engine->row_spans);
     free(engine->row_transitions);
     free(engine->rescheduled_luts);
+    free(engine->near_rows);
+    free(engine->near_pixels);
     free(engine->band_jobs);
     free(engine);
 }
@@ -507,17 +535,201 @@ static row_span_t analyze_row_with_transitions(squid_engine_t* engine, const uin
     return span;
 }
 
+/* True when the analysis found a pixel to drive in `row`. */
+static bool row_is_dirty(const squid_engine_t* engine, int row) {
+    return engine->row_spans[row].end_group > engine->row_spans[row].first_group;
+}
+
+/* ---- squid_neighbour_drive_t: which pixels ---- */
+
+/* The transition index that marks a neighbour in the update running. */
+static uint8_t neighbour_transition(const squid_engine_t* engine) {
+    return (uint8_t)engine->neighbour_level ^ NEIGHBOUR_TRANSITION_BITS;
+}
+
+static void store_word(uint8_t* aligned_bytes, uint32_t value) {
+    memcpy(__builtin_assume_aligned(aligned_bytes, 4), &value, sizeof(value));
+}
+
+/* The lowest bit of each pixel of an 8-pixel group, set where the pixel is not 0. */
+static uint32_t pixels_not_zero(uint32_t pixels) {
+    uint32_t bits = pixels | (pixels >> 2);
+    return (bits | (bits >> 1)) & 0x11111111u;
+}
+
+/* The lowest bit of each 4-bit pixel, packed: the left pixel in bit 0. */
+static uint32_t one_bit_per_pixel(uint32_t bits) {
+    bits = (bits | (bits >> 3)) & 0x03030303u;
+    bits = (bits | (bits >> 6)) & 0x000F000Fu;
+    return (bits | (bits >> 12)) & 0xFFu;
+}
+
+/* The pixels of `drawn` in a group of the target row that have the neighbours'
+ * level left and right of them (SQUID_AROUND_SINGLE_DOTS). */
+static uint32_t single_dots(const squid_engine_t* engine, const uint8_t* target_row, int group, uint32_t drawn) {
+    const uint32_t level = engine->neighbour_level;
+    uint32_t here = pixels_not_zero(load_word(target_row + group * GROUP_IMAGE_BYTES) ^ level);
+    uint32_t beside = here << 4 | here >> 4;
+    if (group > 0) beside |= pixels_not_zero(load_word(target_row + (group - 1) * GROUP_IMAGE_BYTES) ^ level) >> 28;
+    if (group + 1 < engine->width / SQUID_RENDER_PIXEL_GROUP) {
+        beside |= pixels_not_zero(load_word(target_row + (group + 1) * GROUP_IMAGE_BYTES) ^ level) << 28;
+    }
+    return drawn & ~beside;
+}
+
+/* Fills the place of `row` in near_rows: a bit per pixel, set within reach
+ * (columns) of a pixel of the row that has neighbours to drive. */
+static void find_near_in_row(squid_engine_t* engine, const uint8_t* target_image, int row) {
+    const squid_neighbour_drive_t* neighbours = engine->neighbours;
+    const int near_row_count = 2 * neighbours->reach + 1;
+    word_range_t* words = &engine->near_row_words[row % near_row_count];
+    words->first = words->end = 0;
+    if (!row_is_dirty(engine, row)) return;
+    const int word_count = engine->width / 32;
+    const row_span_t* span = &engine->row_spans[row];
+    uint32_t* near_row = engine->near_rows + row % near_row_count * word_count;
+    /* The reach goes into the groups beside the span, no further. */
+    const int first_word = span->first_group > 0 ? (span->first_group - 1) / 4 : 0;
+    const int end_word = span->end_group / 4 + 1 < word_count ? span->end_group / 4 + 1 : word_count;
+    memset(near_row + first_word, 0, (size_t)(end_word - first_word) * sizeof(*near_row));
+    const uint8_t* target_row = target_image_row(engine, target_image, row);
+    const uint8_t* glass_row = image_row(engine, engine->glass_state, row);
+    const uint32_t level = engine->neighbour_level; /* pixels of that level become 0 */
+    bool any = false;
+    for (int group = span->first_group; group < span->end_group; group++) {
+        uint32_t glass_word = load_word(glass_row + group * GROUP_IMAGE_BYTES) ^ level;
+        uint32_t target_word = load_word(target_row + group * GROUP_IMAGE_BYTES) ^ level;
+        if (target_word == glass_word) continue;
+        uint32_t before_pixels = pixels_not_zero(glass_word);
+        uint32_t after_pixels = pixels_not_zero(target_word);
+        uint32_t sources = 0;
+        if (neighbours->around & SQUID_AROUND_ERASED) sources = before_pixels & ~after_pixels;
+        uint32_t drawn = after_pixels & ~before_pixels;
+        if (drawn && (neighbours->around & SQUID_AROUND_SINGLE_DOTS)) {
+            sources |= single_dots(engine, target_row, group, drawn);
+        }
+        if (!sources) continue;
+        near_row[group / 4] |= one_bit_per_pixel(sources) << (group % 4 * 8);
+        any = true;
+    }
+    if (!any) return;
+    words->first = first_word;
+    words->end = end_word;
+    /* Widen, also into the words beside: `before` and `here` are as they were. */
+    uint32_t before = 0;
+    uint32_t here = near_row[first_word];
+    for (int word = first_word; word < end_word; word++) {
+        uint32_t after = word + 1 < end_word ? near_row[word + 1] : 0;
+        uint32_t near = here;
+        for (int distance = 1; distance <= neighbours->reach; distance++) {
+            near |= here << distance | here >> distance | before >> (32 - distance) | after << (32 - distance);
+        }
+        near_row[word] = near;
+        before = here;
+        here = after;
+    }
+}
+
+/* Sets near_pixels to the pixels of `row` within reach of one that has
+ * neighbours to drive, when near_rows has all rows in reach, and widens the
+ * row's span to them. Returns false when there are none. */
+static bool find_near_pixels(squid_engine_t* engine, const group_area_t* area, int row) {
+    const int near_row_count = 2 * engine->neighbours->reach + 1;
+    word_range_t words = {0, 0};
+    for (int near_row = 0; near_row < near_row_count; near_row++) {
+        const word_range_t* near = &engine->near_row_words[near_row];
+        if (near->first == near->end) continue;
+        if (words.first == words.end || near->first < words.first) words.first = near->first;
+        if (near->end > words.end) words.end = near->end;
+    }
+    if (words.first == words.end) return false;
+    memset(engine->near_pixels + words.first, 0, (size_t)(words.end - words.first) * sizeof(*engine->near_pixels));
+    for (int near_row = 0; near_row < near_row_count; near_row++) {
+        const uint32_t* bits = engine->near_rows + near_row * (engine->width / 32);
+        const word_range_t* near = &engine->near_row_words[near_row];
+        for (int word = near->first; word < near->end; word++) engine->near_pixels[word] |= bits[word];
+    }
+    /* Only inside the area, whose ends can be within a word. */
+    if (words.first < area->first_group / 4) words.first = area->first_group / 4;
+    if (words.end > (area->end_group + 3) / 4) words.end = (area->end_group + 3) / 4;
+    if (words.first >= words.end) return false;
+    if (words.first == area->first_group / 4) engine->near_pixels[words.first] &= ~0u << (area->first_group % 4 * 8);
+    if (area->end_group % 4 && words.end - 1 == area->end_group / 4) {
+        engine->near_pixels[words.end - 1] &= ~(~0u << (area->end_group % 4 * 8));
+    }
+    while (words.first < words.end && !engine->near_pixels[words.first]) words.first++;
+    while (words.first < words.end && !engine->near_pixels[words.end - 1]) words.end--;
+    engine->near_pixel_words = words;
+    if (words.first == words.end) return false;
+    int first_group = words.first * 4 + __builtin_ctz(engine->near_pixels[words.first]) / 8;
+    int end_group = words.end * 4 - __builtin_clz(engine->near_pixels[words.end - 1]) / 8;
+    row_span_t* span = &engine->row_spans[row];
+    if (!row_is_dirty(engine, row)) {
+        *span = (row_span_t){(uint16_t)first_group, (uint16_t)end_group};
+        return true;
+    }
+    if (first_group < span->first_group) span->first_group = (uint16_t)first_group;
+    if (end_group > span->end_group) span->end_group = (uint16_t)end_group;
+    return true;
+}
+
+/* Gives those pixels of near_pixels neighbour_transition() that have the
+ * neighbours' level and keep it. Returns false when none do. */
+static bool mark_near_pixels(squid_engine_t* engine, int row) {
+    uint8_t* transition_row = engine->transition_buffer + (size_t)row * engine->width;
+    const uint32_t level = engine->neighbour_level;
+    uint32_t any = 0;
+    for (int word = engine->near_pixel_words.first; word < engine->near_pixel_words.end; word++) {
+        uint8_t* four_pixels = transition_row + word * 32;
+        for (uint32_t pixels = engine->near_pixels[word]; pixels; pixels >>= 4, four_pixels += 4) {
+            if (!(pixels & 0xFu)) continue;
+            uint32_t transitions = load_word(four_pixels);
+            uint32_t others = transitions ^ level; /* a byte of 0: a pixel of the level that stays */
+            uint32_t staying = ~(((others & 0x7F7F7F7Fu) + 0x7F7F7F7Fu) | others) >> 7;
+            /* The product puts bit n of the four at bit 8 * n. */
+            uint32_t marks = (pixels & 0xFu) * 0x00204081u & staying & 0x01010101u;
+            any |= marks;
+            store_word(four_pixels, transitions ^ marks * NEIGHBOUR_TRANSITION_BITS);
+        }
+    }
+    return any != 0;
+}
+
+/* Marks the neighbours in `row`, once the rows in reach below it are compared. */
+static void mark_neighbours(squid_engine_t* engine, const group_area_t* area, int row, bool* neighbours_found) {
+    const row_span_t changed = engine->row_spans[row];
+    if (!find_near_pixels(engine, area, row)) return;
+    if (!mark_near_pixels(engine, row)) {
+        engine->row_spans[row] = changed;
+        return;
+    }
+    squid_transition_set_t* row_transitions = &engine->row_transitions[row];
+    if (changed.first_group == changed.end_group) squid_transition_set_clear(row_transitions);
+    squid_transition_set_add(row_transitions, neighbour_transition(engine));
+    *neighbours_found = true;
+}
+
 /*
  * Pass 1: for every row in the area, find the span of groups that need
  * driving and the transitions in it; union them into `transitions_present`.
  * Rows outside the area get an empty span. Returns the dirty-row count.
+ *
+ * `neighbours_found` (NULL: not wanted) also marks the pixels of
+ * engine->neighbours: each row as soon as the rows below it that are in reach
+ * are compared. It receives whether there are any; neighbour_transition() is
+ * in `transitions_present` only when a pixel of the image makes it.
  */
 static int analyze_rows(squid_engine_t* engine, const uint8_t* target_image,
                         const group_area_t* area, bool drive_all_pixels,
-                        squid_transition_set_t* transitions_present) {
+                        squid_transition_set_t* transitions_present, bool* neighbours_found) {
     int dirty_row_count = 0;
     squid_transition_set_clear(transitions_present);
     memset(engine->row_spans, 0, sizeof(*engine->row_spans) * (size_t)engine->height);
+    const int reach = neighbours_found ? engine->neighbours->reach : 0;
+    if (neighbours_found) {
+        *neighbours_found = false;
+        memset(engine->near_row_words, 0, sizeof(engine->near_row_words)); /* no rows above */
+    }
 
     for (int row = area->top; row < area->bottom; row++) {
         squid_transition_set_t* row_transitions = &engine->row_transitions[row];
@@ -526,20 +738,37 @@ static int analyze_rows(squid_engine_t* engine, const uint8_t* target_image,
                                                              drive_all_pixels, row_transitions)
                               : analyze_row_direct(engine, target_image, row, area,
                                                    drive_all_pixels, row_transitions);
-        if (span.first_group == span.end_group) continue;
-        if (!drive_all_pixels) remove_unchanged_transitions(row_transitions);
-        engine->row_spans[row] = span;
-        for (int word_index = 0; word_index < 8; word_index++) {
-            transitions_present->bits[word_index] |= row_transitions->bits[word_index];
+        if (span.first_group != span.end_group) {
+            if (!drive_all_pixels) remove_unchanged_transitions(row_transitions);
+            engine->row_spans[row] = span;
+            for (int word_index = 0; word_index < 8; word_index++) {
+                transitions_present->bits[word_index] |= row_transitions->bits[word_index];
+            }
+            dirty_row_count++;
         }
-        dirty_row_count++;
+        if (!neighbours_found) continue;
+        find_near_in_row(engine, target_image, row);
+        if (row - reach >= area->top) mark_neighbours(engine, area, row - reach, neighbours_found);
     }
+    if (!neighbours_found) return dirty_row_count;
+    /* The last rows have none below them. */
+    for (int row = area->bottom; row < area->bottom + reach; row++) {
+        engine->near_row_words[row % (2 * reach + 1)] = (word_range_t){0, 0};
+        if (row - reach >= area->top) mark_neighbours(engine, area, row - reach, neighbours_found);
+    }
+    dirty_row_count = 0;
+    for (int row = area->top; row < area->bottom; row++) dirty_row_count += row_is_dirty(engine, row);
     return dirty_row_count;
 }
 
-/* True when the analysis found a pixel to drive in `row`. */
-static bool row_is_dirty(const squid_engine_t* engine, int row) {
-    return engine->row_spans[row].end_group > engine->row_spans[row].first_group;
+/* Room for a table of the engine's own of `phase_count` phases; false when there is no memory. */
+static bool reserve_rescheduled_phases(squid_engine_t* engine, int phase_count) {
+    if (phase_count <= engine->rescheduled_capacity_phases) return true;
+    uint8_t* grown = realloc(engine->rescheduled_luts, (size_t)phase_count * 64);
+    if (!grown) return false;
+    engine->rescheduled_luts = grown;
+    engine->rescheduled_capacity_phases = phase_count;
+    return true;
 }
 
 /*
@@ -548,30 +777,49 @@ static bool row_is_dirty(const squid_engine_t* engine, int row) {
  * sequence from its first push to its last, idle gaps inside it included,
  * and the table keeps the number of hold phases the source has after the
  * latest of those last pushes. Transitions not present are all hold.
+ *
+ * Without `start_at_once` it is a plain copy, for `neighbours` (NULL: none):
+ * neighbour_transition() gets the last `frames` frames of the drive from
+ * `like_from` to `level`, in the frames in which such a pixel gets them. Its
+ * memory must be there already (reserve_rescheduled_phases), since the table
+ * in flash cannot stand in once neighbours are marked.
+ *
  * Returns `source` unchanged when it has per-phase times, nothing in
  * `present` is driven, or the table cannot be allocated.
  */
 static const squid_waveform_phases_t* reschedule_to_start_at_once(squid_engine_t* engine,
                                                                 const EpdWaveformPhases* source,
-                                                                const squid_transition_set_t* present) {
+                                                                const squid_transition_set_t* present,
+                                                                bool start_at_once,
+                                                                const squid_neighbour_drive_t* neighbours) {
     if (source->phase_times) return source; /* refused before this; kept for safety */
     const int phase_count = source->phases;
+    const int like = neighbours ? squid_transition_index(neighbours->level, neighbours->like_from) : -1;
+    int like_first_push = 0;
+    int like_last_push = -1;
     int first_push[256];
     int sequence_length_max = 0;
     int latest_last_push = -1;
     for (int transition = 0; transition < 256; transition++) {
         first_push[transition] = -1;
-        if (!squid_transition_set_contains(present, (uint8_t)transition)) continue;
+        const bool is_present = squid_transition_set_contains(present, (uint8_t)transition);
+        if (!is_present && transition != like) continue;
         uint8_t target_level = squid_transition_target((uint8_t)transition);
         uint8_t current_level = squid_transition_current((uint8_t)transition);
+        int first = -1;
         int last_push = -1;
         for (int phase = 0; phase < phase_count; phase++) {
             if (squid_waveform_drive_code(source, phase, current_level, target_level) == SQUID_DRIVE_HOLD) continue;
-            if (first_push[transition] < 0) first_push[transition] = phase;
+            if (first < 0) first = phase;
             last_push = phase;
         }
         if (last_push < 0) continue;
-        int sequence_length = last_push - first_push[transition] + 1;
+        if (is_present) first_push[transition] = first;
+        if (transition == like) {
+            like_first_push = first;
+            like_last_push = last_push;
+        }
+        int sequence_length = last_push - (start_at_once ? first : 0) + 1;
         if (sequence_length > sequence_length_max) sequence_length_max = sequence_length;
         if (last_push > latest_last_push) latest_last_push = last_push;
     }
@@ -579,12 +827,7 @@ static const squid_waveform_phases_t* reschedule_to_start_at_once(squid_engine_t
     const int trailing_hold_phases = phase_count - 1 - latest_last_push;
     const int new_phase_count = sequence_length_max + trailing_hold_phases;
 
-    if (new_phase_count > engine->rescheduled_capacity_phases) {
-        uint8_t* grown = realloc(engine->rescheduled_luts, (size_t)new_phase_count * 64);
-        if (!grown) return source;
-        engine->rescheduled_luts = grown;
-        engine->rescheduled_capacity_phases = new_phase_count;
-    }
+    if (!reserve_rescheduled_phases(engine, new_phase_count)) return source;
     uint8_t* luts = engine->rescheduled_luts;
     memset(luts, 0, (size_t)new_phase_count * 64);
     for (int transition = 0; transition < 256; transition++) {
@@ -592,11 +835,25 @@ static const squid_waveform_phases_t* reschedule_to_start_at_once(squid_engine_t
         uint8_t target_level = squid_transition_target((uint8_t)transition);
         uint8_t current_level = squid_transition_current((uint8_t)transition);
         int shift = 6 - 2 * (current_level % 4);
+        const int moved_by = start_at_once ? first_push[transition] : 0;
         for (int phase = first_push[transition]; phase < phase_count; phase++) {
-            int new_phase = phase - first_push[transition];
+            int new_phase = phase - moved_by;
             if (new_phase >= new_phase_count) break;
             uint8_t code = squid_waveform_drive_code(source, phase, current_level, target_level);
             luts[(size_t)new_phase * 64 + target_level * 4 + current_level / 4] |= (uint8_t)(code << shift);
+        }
+    }
+    if (like_last_push >= 0) {
+        const uint8_t marked = neighbour_transition(engine);
+        const uint8_t target_level = squid_transition_target(marked);
+        const uint8_t current_level = squid_transition_current(marked);
+        const int shift = 6 - 2 * (current_level % 4);
+        const int moved_by = start_at_once ? like_first_push : 0;
+        int first = like_last_push - neighbours->frames + 1;
+        if (first < like_first_push) first = like_first_push;
+        for (int phase = first; phase <= like_last_push; phase++) {
+            uint8_t code = squid_waveform_drive_code(source, phase, neighbours->like_from, neighbours->level);
+            luts[(size_t)(phase - moved_by) * 64 + target_level * 4 + current_level / 4] |= (uint8_t)(code << shift);
         }
     }
     engine->rescheduled_phases.phases = new_phase_count;
@@ -923,6 +1180,26 @@ static void commit_glass_state(squid_engine_t* engine, const uint8_t* target_ima
     }
 }
 
+/* The request's neighbour drive when this update can have one, with what it
+ * needs set up; else NULL. */
+static const squid_neighbour_drive_t* usable_neighbours(squid_engine_t* engine, const squid_update_request_t* request,
+                                                        const squid_waveform_phases_t* phases) {
+    const squid_neighbour_drive_t* neighbours = request->neighbours;
+    if (!neighbours || (request->flags & SQUID_UPDATE_DRIVE_ALL_PIXELS) || !engine->transition_buffer) return NULL;
+    if (!neighbours->frames || !neighbours->around || neighbours->reach < 1 ||
+        neighbours->reach > SQUID_NEIGHBOUR_REACH_MAX || neighbours->level >= SQUID_LEVEL_COUNT ||
+        neighbours->like_from >= SQUID_LEVEL_COUNT) {
+        return NULL;
+    }
+    if (!transition_is_driven(phases, neighbours->like_from, neighbours->level)) return NULL;
+    if (!reserve_rescheduled_phases(engine, squid_waveform_phase_count(phases))) return NULL;
+    if (!engine->near_rows) engine->near_rows = allocate_fast((size_t)NEAR_ROWS_MAX * (size_t)engine->width / 8);
+    if (!engine->near_pixels) engine->near_pixels = allocate_fast((size_t)engine->width / 8);
+    if (!engine->near_rows || !engine->near_pixels) return NULL;
+    engine->neighbour_level = neighbours->level * 0x11111111u;
+    return neighbours;
+}
+
 squid_err_t squid_engine_update(squid_engine_t* engine, const squid_update_request_t* request,
                             const squid_frame_sink_t* sink, squid_update_stats_t* stats_out) {
     if (stats_out) memset(stats_out, 0, sizeof(*stats_out));
@@ -953,8 +1230,15 @@ squid_err_t squid_engine_update(squid_engine_t* engine, const squid_update_reque
 
     squid_transition_set_t transitions_present;
     int64_t analysis_start_us = engine_now_us(engine);
+    engine->neighbours = usable_neighbours(engine, request, phases);
+    bool neighbours_found = false;
     stats.dirty_rows = analyze_rows(engine, request->target_image, &area, drive_all_pixels,
-                                    &transitions_present);
+                                    &transitions_present, engine->neighbours ? &neighbours_found : NULL);
+    if (neighbours_found && squid_transition_set_contains(&transitions_present, neighbour_transition(engine))) {
+        neighbours_found = false; /* the image makes that transition itself */
+        stats.dirty_rows = analyze_rows(engine, request->target_image, &area, drive_all_pixels,
+                                        &transitions_present, NULL);
+    }
     int64_t planning_start_us = engine_now_us(engine);
     stats.analysis_us = (int32_t)(planning_start_us - analysis_start_us);
 
@@ -963,10 +1247,14 @@ squid_err_t squid_engine_update(squid_engine_t* engine, const squid_update_reque
             if (stats_out) *stats_out = stats; /* nothing was scanned */
             return SQUID_ERR_NOT_FOUND;
         }
-        if (request->flags & SQUID_UPDATE_START_ALL_TRANSITIONS_AT_ONCE) {
-            phases = reschedule_to_start_at_once(engine, phases, &transitions_present);
-            if (phases == &engine->rescheduled_phases) stats.rescheduled_phases = phases->phases;
+        const bool start_at_once = (request->flags & SQUID_UPDATE_START_ALL_TRANSITIONS_AT_ONCE) != 0;
+        if (start_at_once || neighbours_found) {
+            phases = reschedule_to_start_at_once(engine, phases, &transitions_present, start_at_once,
+                                                 neighbours_found ? engine->neighbours : NULL);
+            if (start_at_once && phases == &engine->rescheduled_phases) stats.rescheduled_phases = phases->phases;
         }
+        if (neighbours_found) squid_transition_set_add(&transitions_present, neighbour_transition(engine));
+        stats.neighbours_driven = neighbours_found;
         squid_err_t plan_result = plan_frames(engine, phases, &transitions_present, request->flags);
         if (plan_result != SQUID_OK) {
             if (stats_out) *stats_out = stats; /* nothing was scanned */
@@ -989,4 +1277,15 @@ squid_err_t squid_engine_update(squid_engine_t* engine, const squid_update_reque
     stats.glass_commit_us = (int32_t)(engine_now_us(engine) - commit_start_us);
     if (stats_out) *stats_out = stats;
     return SQUID_OK;
+}
+
+squid_err_t squid_engine_hold(squid_engine_t* engine, const squid_frame_sink_t* sink, int frame_count) {
+    if (!engine || !sink || !sink->scan_frame || frame_count <= 0) return SQUID_ERR_ARG;
+    for (int row = 0; row < engine->height; row++) engine->frame_row_table[row] = engine->all_hold_row;
+    squid_err_t result = sink->scan_frame(sink->context, engine->frame_row_table, engine->height, frame_count);
+    if (sink_queues_frames(sink)) {
+        squid_err_t finish_result = sink->finish(sink->context);
+        if (result == SQUID_OK) result = finish_result;
+    }
+    return result == SQUID_OK ? SQUID_OK : SQUID_ERR_SINK;
 }

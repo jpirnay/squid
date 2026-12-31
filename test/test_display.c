@@ -547,6 +547,134 @@ static void test_invalid_boards(void) {
     squid_display_destroy(NULL);
 }
 
+/* ---- what the board's panel needs beside the table ---- */
+
+static squid_panel_care_t fake_care; /* what the board answers */
+static int care_asked;
+static int care_mode;
+static void fake_panel_care(void* context, const squid_panel_care_request_t* request, squid_panel_care_t* care_out) {
+    (void)context;
+    CHECK(request->phases && request->temperature_celsius == panel_celsius);
+    CHECK(care_out->rest_frames == 0 && care_out->neighbours.reach == 0); /* it comes zeroed */
+    care_asked++;
+    care_mode = request->mode;
+    *care_out = fake_care;
+}
+
+/* Black takes three frames and white four, so a neighbour gets the last of them. */
+static squid_display_t* create_display_with_care(uint8_t level) {
+    static squid_board_t board;
+    board = full_board;
+    board.get_panel_care = fake_panel_care;
+    reset_fakes();
+    care_asked = 0;
+    fake_care = (squid_panel_care_t){
+        .neighbours = {.level = level, .like_from = level ^ 0xF, .frames = 1, .reach = 2, .around = SQUID_AROUND_ERASED},
+        .rest_frames = 43,
+        .updates_without_rest_max = 10,
+    };
+    test_waveform_init(&gray_waveform, SQUID_MODE_GC16, 1, 4);
+    for (int phase = 0; phase < 3; phase++) test_waveform_set_toward_target(&gray_waveform, 0, phase);
+    test_waveform_set(&gray_waveform, 0, 3, SQUID_LEVEL_BLACK, SQUID_LEVEL_WHITE, SQUID_DRIVE_TOWARD_WHITE);
+    return create_display(&board, HOLD_MS);
+}
+
+static int questions_before_stop; /* keep_going() says yes this often */
+static bool keep_going_for_a_while(void* context) {
+    CHECK(context == &questions_before_stop);
+    return questions_before_stop-- > 0;
+}
+
+/* One pixel on the background goes, and comes back undriven. True when its
+ * neighbour was driven along. */
+static bool erasing_drives_the_neighbour(squid_display_t* display, squid_refresh_t refresh, bool on_white) {
+    const uint8_t* background = on_white ? white_image : black_image;
+    static _Alignas(16) uint8_t dotted_image[IMAGE_BYTES];
+    memcpy(dotted_image, background, sizeof(dotted_image));
+    dotted_image[WIDTH / 2 + 5] ^= 0x0F; /* pixel 10 of row 1 */
+    squid_display_set_glass(display, dotted_image);
+    squid_sim_panel_reset_net_drive(&sim_panel);
+    CHECK_EQUAL_INT(refresh, refresh_done(display, background, refresh, SQUID_OK));
+    CHECK(sim_panel.net_drive[WIDTH + 10] != 0);
+    CHECK_EQUAL_INT(0, sim_panel.net_drive[WIDTH + 20]);
+    int neighbour = sim_panel.net_drive[WIDTH + 11];
+    CHECK(neighbour == 0 || (neighbour > 0) == (sim_panel.net_drive[WIDTH + 10] > 0)); /* the same way as the pixel */
+    return neighbour != 0;
+}
+
+static void test_driven_neighbours_get_a_rest(void) {
+    squid_display_t* display = create_display_with_care(SQUID_LEVEL_BLACK);
+    CHECK(squid_display_rest(display, NULL, NULL)); /* nothing owed, nothing powered */
+    CHECK(calls_were("p"));
+
+    /* The board is asked for FAST and PARTIAL only, and with the mode. */
+    refresh_done(display, black_image, SQUID_REFRESH_FULL, SQUID_OK); /* the first one: a CLEAR */
+    refresh_done(display, white_image, SQUID_REFRESH_FULL, SQUID_OK);
+    CHECK_EQUAL_INT(0, care_asked);
+    CHECK(squid_display_rest(display, NULL, NULL));
+
+    /* The level decides: white neighbours are not black ones. */
+    CHECK(!erasing_drives_the_neighbour(display, SQUID_REFRESH_PARTIAL, true));
+    CHECK(care_asked == 1 && care_mode == SQUID_MODE_GC16);
+    CHECK(erasing_drives_the_neighbour(display, SQUID_REFRESH_PARTIAL, false));
+    memset(calls, 0, sizeof(calls));
+    frames_scanned = 0;
+    squid_sim_panel_reset_net_drive(&sim_panel);
+    CHECK(squid_display_rest(display, NULL, NULL));
+    CHECK(calls_were("VOov") && rails_up); /* at 0 V with VCOM on, then the hold goes on */
+    CHECK_EQUAL_INT(43, frames_scanned);
+    CHECK_EQUAL_INT(0, squid_sim_panel_max_abs_net_drive(&sim_panel));
+    CHECK(squid_display_rest(display, NULL, NULL));
+    CHECK_EQUAL_INT(43, frames_scanned);
+
+    /* Cut short it stays owed, and starts over. */
+    CHECK(erasing_drives_the_neighbour(display, SQUID_REFRESH_PARTIAL, false));
+    frames_scanned = 0;
+    questions_before_stop = 3;
+    CHECK(!squid_display_rest(display, keep_going_for_a_while, &questions_before_stop));
+    CHECK_EQUAL_INT(3 * 4, frames_scanned);
+    CHECK(rails_up);
+    questions_before_stop = 11;
+    CHECK(squid_display_rest(display, keep_going_for_a_while, &questions_before_stop));
+    CHECK_EQUAL_INT(3 * 4 + 43, frames_scanned);
+
+    /* A scan that fails ends it, and it stays owed. */
+    CHECK(erasing_drives_the_neighbour(display, SQUID_REFRESH_PARTIAL, false));
+    scan_fails = true;
+    CHECK(!squid_display_rest(display, NULL, NULL));
+    scan_fails = false;
+
+    /* It never powers the panel up. */
+    squid_display_power_off(display);
+    memset(calls, 0, sizeof(calls));
+    frames_scanned = 0;
+    CHECK(!squid_display_rest(display, NULL, NULL));
+    CHECK(calls_were("") && frames_scanned == 0 && !rails_up);
+
+    /* A board that asks for no rest owes none. */
+    fake_care.rest_frames = 0;
+    squid_display_destroy(display);
+    display = create_display_with_care(SQUID_LEVEL_BLACK);
+    fake_care.rest_frames = 0;
+    refresh_done(display, black_image, SQUID_REFRESH_FULL, SQUID_OK);
+    for (int update = 0; update < 12; update++) CHECK(erasing_drives_the_neighbour(display, SQUID_REFRESH_PARTIAL, false));
+    CHECK(squid_display_rest(display, NULL, NULL));
+    squid_display_destroy(display);
+}
+
+static void test_updates_without_a_rest_are_limited(void) {
+    squid_display_t* display = create_display_with_care(SQUID_LEVEL_BLACK);
+    refresh_done(display, black_image, SQUID_REFRESH_FULL, SQUID_OK);
+    for (int update = 0; update < 10; update++) CHECK(erasing_drives_the_neighbour(display, SQUID_REFRESH_PARTIAL, false));
+    CHECK(!erasing_drives_the_neighbour(display, SQUID_REFRESH_PARTIAL, false));
+    questions_before_stop = 3;
+    CHECK(!squid_display_rest(display, keep_going_for_a_while, &questions_before_stop));
+    CHECK(!erasing_drives_the_neighbour(display, SQUID_REFRESH_PARTIAL, false));
+    CHECK(squid_display_rest(display, NULL, NULL));
+    CHECK(erasing_drives_the_neighbour(display, SQUID_REFRESH_PARTIAL, false));
+    squid_display_destroy(display);
+}
+
 int main(void) {
     printf("test_display\n");
     squid_sim_panel_init(&sim_panel, WIDTH, HEIGHT, SQUID_PACKING_FIRST_PIXEL_HIGH_BITS);
@@ -560,6 +688,8 @@ int main(void) {
     RUN_TEST(test_outputs_that_do_not_switch);
     RUN_TEST(test_vcom_calibration);
     RUN_TEST(test_invalid_boards);
+    RUN_TEST(test_driven_neighbours_get_a_rest);
+    RUN_TEST(test_updates_without_a_rest_are_limited);
     squid_sim_panel_free(&sim_panel);
     return test_summary();
 }

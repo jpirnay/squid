@@ -95,6 +95,23 @@ void squid_display_destroy(squid_display_t* display);
 squid_err_t squid_display_update(squid_display_t* display, const uint8_t* image, squid_refresh_t refresh,
                                  squid_display_stats_t* stats_out);
 
+/** False ends squid_display_rest() early. */
+typedef bool (*squid_keep_going_t)(void* context);
+
+/**
+ * Gives the panel the rest its board asked for (squid_panel_care_t.rest_frames):
+ * frames at 0 V, with VCOM on. The image stays. Does nothing when no rest is
+ * owed, or when the panel is off already: it needs a hold
+ * (squid_display_config_t.power_hold_ms) and never powers up.
+ *
+ * `keep_going` (NULL: always) is asked every few frames, so that an update that
+ * comes meanwhile need not wait. A rest that was cut short starts over at the
+ * next call.
+ *
+ * Returns true when no rest is owed any more.
+ */
+bool squid_display_rest(squid_display_t* display, squid_keep_going_t keep_going, void* context);
+
 /** Tells the display what the glass shows (same format as an update's image),
  * for example an image left from before a reboot. */
 squid_err_t squid_display_set_glass(squid_display_t* display, const uint8_t* image);

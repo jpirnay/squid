@@ -12,6 +12,7 @@ set(SQUID_TESTS
     test_timing
     test_sim_output
     test_vcom
+    test_neighbour_drive
 )
 
 foreach(test_name IN LISTS SQUID_TESTS)
@@ -32,7 +33,7 @@ target_compile_definitions(squid_simd PRIVATE SQUID_USE_SIMD=1)
 add_library(squid_sim_simd STATIC ${SQUID_SIM_SOURCES_ABSOLUTE})
 target_link_libraries(squid_sim_simd PUBLIC squid_simd)
 
-foreach(test_name IN ITEMS test_pixels test_engine)
+foreach(test_name IN ITEMS test_pixels test_engine test_neighbour_drive)
     add_executable(${test_name}_simd ${test_name}.c synthetic_waveforms.c)
     target_link_libraries(${test_name}_simd PRIVATE squid_sim_simd squid_waveforms)
     target_include_directories(${test_name}_simd PRIVATE ${SQUID_INTERNAL_INCLUDE_DIR})

@@ -177,6 +177,48 @@ enum {
     SQUID_UPDATE_TARGET_IS_ONE_ROW = 1u << 4,
 };
 
+/** Farthest squid_neighbour_drive_t.reach. */
+#define SQUID_NEIGHBOUR_REACH_MAX 3
+
+/** Which changed pixels have neighbours to drive (squid_neighbour_drive_t.around). */
+enum {
+    /** Pixels that turn to `level`: what is erased from a background of that level. */
+    SQUID_AROUND_ERASED = 1u << 0,
+    /** New pixels with `level` left and right of them: the dots of a dithered gray. */
+    SQUID_AROUND_SINGLE_DOTS = 1u << 1,
+};
+
+/**
+ * A drive for the neighbours of changed pixels (squid_update_request_t.neighbours).
+ *
+ * A differential update leaves pixels that keep their level alone. Driving a
+ * pixel also moves the ink a little past it, and no table drives black on
+ * black or white on white, so next to changed pixels a trace stays and adds up
+ * from update to update. With a neighbour drive, pixels at `level` that stay
+ * there, within `reach` pixels (rows and columns) of a changed pixel named by
+ * `around`, are driven like a pixel that goes from `like_from` to `level`: in
+ * the last `frames` frames of that pixel's drive, with the same codes in the
+ * same frames, and held before. So a neighbour never gets a code that the table
+ * does not give a real pixel in that frame.
+ *
+ * Which pixels, how many frames and whether at all belong to a panel, a mode
+ * and a temperature: the engine knows no numbers. The drive is not balanced by
+ * an opposite one; squid_update_stats_t.neighbours_driven says when it ran
+ * (squid_display.h gives the panel a rest at 0 V after it).
+ *
+ * Needs a transition buffer. Ignored with SQUID_UPDATE_DRIVE_ALL_PIXELS, when
+ * the table does not drive `like_from` -> `level`, and in an update whose own
+ * pixels make the transition the engine marks neighbours with
+ * ((level ^ 1) <- (level ^ 14)).
+ */
+typedef struct {
+    uint8_t level;     /**< the level the neighbours have and keep: 0..15 */
+    uint8_t like_from; /**< they are driven like a pixel going from this level to `level` */
+    uint8_t frames;    /**< the last so many frames of that drive; 0: none */
+    uint8_t reach;     /**< 1..SQUID_NEIGHBOUR_REACH_MAX pixels; 0: none */
+    uint8_t around;    /**< SQUID_AROUND_* */
+} squid_neighbour_drive_t;
+
 /** One update: what to show, where, and with which waveform mode. */
 typedef struct {
     const uint8_t* target_image; /**< 4-bit image, same size as the panel (or one row, see
@@ -187,6 +229,7 @@ typedef struct {
                                     it (SQUID reads no sensor). 25 if none is available. */
     const squid_rect_t* area;      /**< NULL = whole panel; widened horizontally to multiples of 8 */
     unsigned flags;              /**< SQUID_UPDATE_* */
+    const squid_neighbour_drive_t* neighbours; /**< NULL: none */
 } squid_update_request_t;
 
 /** What one update did and where its time went. */
@@ -201,6 +244,7 @@ typedef struct {
     int waveform_phases;   /**< phases in the chosen waveform table */
     int skipped_phases;    /**< idle leading phases the planner dropped */
     int discharge_frames;  /**< all-hold frames added at the end (see squid_engine_update) */
+    bool neighbours_driven; /**< the update found neighbours and drove them (squid_neighbour_drive_t) */
     int rescheduled_phases; /**< phases after SQUID_UPDATE_START_ALL_TRANSITIONS_AT_ONCE; 0 if not used */
     /** Only with squid_engine_config_t.clock_us; otherwise 0. */
     int32_t analysis_us;           /**< comparing target and glass state, row by row */
@@ -265,6 +309,12 @@ void squid_engine_fill_glass_state(squid_engine_t* engine, uint8_t level);
  */
 squid_err_t squid_engine_update(squid_engine_t* engine, const squid_update_request_t* request,
                             const squid_frame_sink_t* sink, squid_update_stats_t* stats_out);
+
+/**
+ * Scans `frame_count` frames that hold every pixel at 0 V, and ends the stream:
+ * with VCOM on, a rest for the panel. The image and the glass state stay.
+ */
+squid_err_t squid_engine_hold(squid_engine_t* engine, const squid_frame_sink_t* sink, int frame_count);
 
 #ifdef __cplusplus
 }
